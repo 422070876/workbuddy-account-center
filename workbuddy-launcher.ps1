@@ -1,0 +1,1255 @@
+﻿#requires -Version 5.1
+<#
+WorkBuddy 账号中心 —— 本地多账号登录器
+
+- 列出本机已缓存的全部 WorkBuddy 账号（不限个数）
+- 一键切换账号，切换时把当前账号的聊天记录合并到目标账号（可关闭）
+- 「添加账号」直接拉起登录页，登录完成后自动登记为新账号
+- 「合并全部」把其他账号的聊天记录一次性汇总到当前账号
+- 账号可自定义备注名，配置存 %LOCALAPPDATA%\WorkBuddySwitch\accounts.json
+
+用法：双击桌面「WorkBuddy 账号中心」，或
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\workbuddy-launcher.ps1
+#>
+param(
+    [switch]$SelfTest,
+    [string]$CapturePath
+)
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+
+<#
+把自己这个控制台窗口藏掉。
+快捷方式已经改成 wscript 拉起（根本没有控制台），这里兜住另外两种情况：
+双击 .ps1 / 右键「使用 PowerShell 运行」——控制台是临时生成给我们的，直接隐藏；
+从已经打开的终端里手动执行——那是用户自己的窗口，不能动，所以按父进程判断。
+#>
+function Hide-OwnConsole {
+    try {
+        if (-not ('WbNative' -as [type])) {
+            Add-Type -Namespace WbNative -Name ConsoleApi -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+'@
+        }
+        $h = [WbNative.ConsoleApi]::GetConsoleWindow()
+        if ($h -eq [IntPtr]::Zero) { return }   # 本来就没有控制台
+        $parentId = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction SilentlyContinue).ParentProcessId
+        $parentName = ''
+        if ($parentId) { $parentName = (Get-Process -Id $parentId -ErrorAction SilentlyContinue).ProcessName }
+        if ($parentName -in @('explorer', 'wscript', 'cscript')) {
+            [void][WbNative.ConsoleApi]::ShowWindow($h, 0)
+        }
+    } catch { }
+}
+
+if (-not $SelfTest -and -not $CapturePath) { Hide-OwnConsole }
+
+<#
+无窗口执行外部程序并取回输出。
+账号中心自己没有控制台，直接用 & 调 python.exe 会给它新分配一个黑框，
+所以统一走 CreateNoWindow + 重定向。
+#>
+function Invoke-Hidden([string]$exe, [string[]]$arguments) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $quoted = @()
+    foreach ($a in $arguments) {
+        if ($a -match '[\s"]') { $quoted += ('"' + ($a -replace '"', '\"') + '"') } else { $quoted += $a }
+    }
+    $psi.Arguments = ($quoted -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    try {
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    } catch { }
+    try {
+        $p = [System.Diagnostics.Process]::Start($psi)
+        # 两个流都要异步读，否则任意一个缓冲区写满就会互相等死
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        $p.WaitForExit()
+        return [pscustomobject]@{
+            Output   = [string]$outTask.Result
+            Error    = [string]$errTask.Result
+            ExitCode = $p.ExitCode
+        }
+    } catch {
+        return [pscustomobject]@{ Output = ''; Error = $_.Exception.Message; ExitCode = -1 }
+    }
+}
+
+$script:root      = Split-Path -Parent $MyInvocation.MyCommand.Path
+$switchScript     = Join-Path $script:root 'switch-workbuddy.ps1'
+$pyScript         = Join-Path $script:root 'migrate-sessions.py'
+$authDir          = Join-Path $env:LOCALAPPDATA 'CodeBuddyExtension\Data\Public\auth'
+$mainFile         = Join-Path $authDir 'workbuddy-desktop.info'
+$storeDir         = Join-Path $env:LOCALAPPDATA 'WorkBuddySwitch'
+$configFile       = Join-Path $storeDir 'accounts.json'
+$logFile          = Join-Path $storeDir 'switch.log'
+$selfTestLog      = Join-Path $storeDir 'launcher-selftest.log'
+$psExe            = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+
+New-Item -ItemType Directory -Path $storeDir -Force | Out-Null
+
+# ——配色（深色，贴近 IDE 主题）——
+$cBg      = [System.Drawing.Color]::FromArgb(22, 23, 27)
+$cCard    = [System.Drawing.Color]::FromArgb(34, 36, 42)
+$cCardCur = [System.Drawing.Color]::FromArgb(38, 44, 58)
+$cText    = [System.Drawing.Color]::FromArgb(236, 237, 239)
+$cMuted   = [System.Drawing.Color]::FromArgb(138, 143, 154)
+$cAccent  = [System.Drawing.Color]::FromArgb(63, 123, 255)
+$cGreen   = [System.Drawing.Color]::FromArgb(47, 191, 113)
+$cDanger  = [System.Drawing.Color]::FromArgb(224, 108, 96)
+$cBorder  = [System.Drawing.Color]::FromArgb(48, 51, 60)
+$cWarn    = [System.Drawing.Color]::FromArgb(230, 176, 80)
+
+$fontBase  = New-Object System.Drawing.Font -ArgumentList 'Microsoft YaHei UI', 9
+$fontSmall = New-Object System.Drawing.Font -ArgumentList 'Microsoft YaHei UI', 8
+$fontName  = New-Object System.Drawing.Font -ArgumentList 'Microsoft YaHei UI', 10.5, ([System.Drawing.FontStyle]::Bold)
+$fontTitle = New-Object System.Drawing.Font -ArgumentList 'Microsoft YaHei UI', 13.5, ([System.Drawing.FontStyle]::Bold)
+
+# ———————————————————— 配置 ————————————————————
+$script:cfg = @{ mergeOnSwitch = $true; accounts = @{} }
+
+function Load-Config {
+    if (-not (Test-Path $configFile)) { return }
+    try {
+        $j = Get-Content $configFile -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ($null -ne $j.mergeOnSwitch) { $script:cfg.mergeOnSwitch = [bool]$j.mergeOnSwitch }
+        if ($j.accounts) {
+            foreach ($p in $j.accounts.PSObject.Properties) {
+                if ($p.Value -and $p.Value.label) {
+                    $script:cfg.accounts[$p.Name] = @{ label = [string]$p.Value.label }
+                }
+            }
+        }
+    } catch { }
+}
+
+function Save-Config {
+    try {
+        $script:cfg | ConvertTo-Json -Depth 5 | Set-Content -Path $configFile -Encoding UTF8
+    } catch { }
+}
+
+function Get-Label([string]$uid) { if ($script:cfg.accounts.ContainsKey($uid)) { return $script:cfg.accounts[$uid].label } return $null }
+
+function Set-Label([string]$uid, [string]$label) {
+    if ([string]::IsNullOrWhiteSpace($label)) { $script:cfg.accounts.Remove($uid) }
+    else { $script:cfg.accounts[$uid] = @{ label = $label.Trim() } }
+    Save-Config
+}
+
+# ———————————————————— 积分缓存（由 wbcheckin.py 写，这里只读）————————————————————
+$checkinFile = Join-Path $storeDir 'checkin.json'
+$checkinPy   = Join-Path $script:root 'wbcheckin.py'
+$script:checkin = @{}
+
+function Load-Checkin {
+    $script:checkin = @{}
+    if (-not (Test-Path $checkinFile)) { return }
+    try {
+        $j = Get-Content $checkinFile -Raw -ErrorAction Stop | ConvertFrom-Json
+        foreach ($p in $j.PSObject.Properties) { $script:checkin[$p.Name] = $p.Value }
+    } catch { }
+}
+
+function Get-Checkin([string]$uid) {
+    if ($script:checkin.ContainsKey($uid)) { return $script:checkin[$uid] }
+    return $null
+}
+
+function Find-Py {
+    $py = 'C:\python\anaconda3\python.exe'
+    if (Test-Path $py) { return $py }
+    $cmd = Get-Command python.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+<#
+刷新所有账号的积分/到期：只读，不签到。
+走直连模式（wbcheckin.py --all），不需要客户端在运行、也不切号，
+本机所有账号几秒内一次刷完。
+#>
+function Update-AllCheckin {
+    if (-not (Test-Path $checkinPy)) { return }
+    $py = Find-Py
+    if (-not $py) { return }
+    try {
+        $env:PYTHONIOENCODING = 'utf-8'
+        $raw = (Invoke-Hidden $py @($checkinPy, '--all', '--json')).Output.Trim()
+        if (-not $raw) { return }
+        $j = $raw | ConvertFrom-Json
+        if (-not $j -or -not $j.accounts) { return }
+        foreach ($a in $j.accounts) {
+            if (-not $a.uid) { continue }
+            if ($a.ok) {
+                $script:checkin[$a.uid] = [pscustomobject]@{
+                    fetched_at    = $a.fetched_at
+                    plan          = $a.plan.name
+                    total         = $a.plan.total_credits
+                    earliest      = $a.expiry.earliest
+                    days_left     = $a.expiry.days_left
+                    soon_7d       = $a.expiry.soon_7d
+                    checked_today = $a.activity.checked_today
+                    streak        = $a.activity.streak_days
+                    claim         = $null
+                    error         = $null
+                }
+            } else {
+                $script:checkin[$a.uid] = [pscustomobject]@{
+                    fetched_at = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+                    error      = $(if ($a.error) { $a.error } else { '读取失败' })
+                }
+            }
+        }
+        try {
+            $script:checkin | ConvertTo-Json -Depth 5 | Set-Content -Path $checkinFile -Encoding UTF8
+        } catch { }
+    } catch { }
+}
+
+# ———————————————————— 账号读取 ————————————————————
+function Read-Info($path) {
+    try { return (Get-Content $path -Raw -ErrorAction Stop | ConvertFrom-Json) } catch { return $null }
+}
+
+<#
+把「当前正在登录的账号」的登录态落一份快照。
+这样即使你是在客户端里手动换的账号（不是用「添加账号」），下次打开账号中心它也会自动出现在列表里。
+只在主文件比已有快照更新时才写，且先校验 JSON 能解析，避免抓到写了一半的文件。
+#>
+function Sync-CurrentSnapshot {
+    if (-not (Test-Path $mainFile)) { return }
+    $obj = Read-Info $mainFile
+    if (-not $obj -or -not $obj.account -or -not $obj.account.uid) { return }
+    $uid = [string]$obj.account.uid
+    if ($uid.Length -lt 8) { return }
+    $snap = Join-Path $storeDir ('account-' + $uid.Substring(0, 8) + '.info')
+    if (Test-Path $snap) {
+        if ((Get-Item $snap).LastWriteTime -ge (Get-Item $mainFile).LastWriteTime) { return }
+    }
+    try { Copy-Item $mainFile $snap -Force -ErrorAction Stop } catch { }
+}
+
+function Get-AccountList {
+    Sync-CurrentSnapshot
+    $known = @{}
+    $candidates = @()
+    if (Test-Path $mainFile) { $candidates += $mainFile }
+    $candidates += Get-ChildItem $authDir -Filter 'workbuddy-desktop.*.info' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notlike '*tmp*' } | ForEach-Object { $_.FullName }
+    $candidates += Get-ChildItem $storeDir -Filter 'account-*.info' -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.FullName }
+
+    foreach ($p in $candidates) {
+        $obj = Read-Info $p
+        if (-not $obj -or -not $obj.account -or -not $obj.account.uid) { continue }
+        $uid = [string]$obj.account.uid
+        if (-not $known.ContainsKey($uid) -or (Get-Item $p).LastWriteTime -gt (Get-Item $known[$uid]).LastWriteTime) {
+            $known[$uid] = $p
+        }
+    }
+
+    $current = $null
+    if (Test-Path $mainFile) {
+        $m = Read-Info $mainFile
+        if ($m -and $m.account) { $current = [string]$m.account.uid }
+    }
+
+    $list = @()
+    $i = 0
+    foreach ($uid in ($known.Keys | Sort-Object)) {
+        $i++
+        $obj = Read-Info $known[$uid]
+        $expires = $null
+        if ($obj.auth -and $obj.auth.expiresAt) { $expires = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$obj.auth.expiresAt).LocalDateTime }
+        $list += [pscustomobject]@{
+            Uid      = $uid
+            Index    = $i
+            Uin      = if ($obj.account.uin) { [string]$obj.account.uin } else { '' }
+            Expires  = $expires
+            Cached   = (Get-Item $known[$uid]).LastWriteTime
+            Path     = $known[$uid]
+            IsCurrent = ($uid -eq $current)
+            Label    = Get-Label $uid
+        }
+    }
+    return ,$list
+}
+
+function Get-SessionStats {
+    $map = @{}
+    $py = 'C:\python\anaconda3\python.exe'
+    if (-not (Test-Path $py)) {
+        $cmd = Get-Command python.exe -ErrorAction SilentlyContinue
+        if ($cmd) { $py = $cmd.Source } else { return $map }
+    }
+    if (-not (Test-Path $pyScript)) { return $map }
+    try {
+        $env:PYTHONIOENCODING = 'utf-8'
+        $raw = (Invoke-Hidden $py @($pyScript, '--stats')).Output
+        if (-not $raw.Trim()) { return $map }
+        $j = $raw | ConvertFrom-Json
+        if ($j.accounts) {
+            foreach ($p in $j.accounts.PSObject.Properties) {
+                $map[$p.Name] = [int]$p.Value.sessions
+            }
+        }
+    } catch { }
+    return $map
+}
+
+function Get-DisplayName($acc) {
+    if ($acc.Label) { return $acc.Label }
+    return ('账号' + $acc.Index)
+}
+
+function Format-Ago($dt) {
+    if (-not $dt) { return '未知' }
+    $span = (Get-Date) - $dt
+    if ($span.TotalMinutes -lt 2) { return '刚刚' }
+    if ($span.TotalHours -lt 1) { return ('{0} 分钟前' -f [int]$span.TotalMinutes) }
+    if ($span.TotalDays -lt 1) { return ('{0} 小时前' -f [int]$span.TotalHours) }
+    if ($span.TotalDays -lt 30) { return ('{0} 天前' -f [int]$span.TotalDays) }
+    return $dt.ToString('yyyy-MM-dd')
+}
+
+# ———————————————————— 绘图工具 ————————————————————
+function New-RoundedPath([System.Drawing.RectangleF]$rect, [float]$radius) {
+    $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $d = $radius * 2
+    $path.AddArc($rect.X, $rect.Y, $d, $d, 180, 90)
+    $path.AddArc($rect.Right - $d, $rect.Y, $d, $d, 270, 90)
+    $path.AddArc($rect.Right - $d, $rect.Bottom - $d, $d, $d, 0, 90)
+    $path.AddArc($rect.X, $rect.Bottom - $d, $d, $d, 90, 90)
+    $path.CloseFigure()
+    return $path
+}
+
+function New-AvatarColor([string]$uid) {
+    $palette = @(
+        [System.Drawing.Color]::FromArgb(63, 123, 255),
+        [System.Drawing.Color]::FromArgb(155, 108, 255),
+        [System.Drawing.Color]::FromArgb(47, 175, 155),
+        [System.Drawing.Color]::FromArgb(224, 150, 70),
+        [System.Drawing.Color]::FromArgb(214, 92, 128)
+    )
+    $h = 0
+    foreach ($ch in $uid.ToCharArray()) { $h = ($h * 31 + [int]$ch) % 100000 }
+    return $palette[$h % $palette.Count]
+}
+
+# ———————————————————— 主窗体 ————————————————————
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'WorkBuddy 账号中心'
+$form.ClientSize = New-Object System.Drawing.Size -ArgumentList 464, 690
+$form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+$form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedSingle
+$form.MaximizeBox = $false
+$form.BackColor = $cBg
+$form.ForeColor = $cText
+$form.Font = $fontBase
+
+# 标题
+$title = New-Object System.Windows.Forms.Label
+$title.Text = 'WorkBuddy 账号中心'
+$title.Font = $fontTitle
+$title.ForeColor = $cText
+$title.AutoSize = $false
+$title.Location = New-Object System.Drawing.Point -ArgumentList 18, 14
+$title.Size = New-Object System.Drawing.Size -ArgumentList 300, 30
+$form.Controls.Add($title)
+
+$subtitle = New-Object System.Windows.Forms.Label
+$subtitle.Text = '本地登录态切换 · 聊天记录合并'
+$subtitle.Font = $fontSmall
+$subtitle.ForeColor = $cMuted
+$subtitle.AutoSize = $false
+$subtitle.Location = New-Object System.Drawing.Point -ArgumentList 20, 44
+$subtitle.Size = New-Object System.Drawing.Size -ArgumentList 300, 20
+$form.Controls.Add($subtitle)
+
+# 当前账号横幅
+$banner = New-Object System.Windows.Forms.Panel
+$banner.Location = New-Object System.Drawing.Point -ArgumentList 16, 72
+$banner.Size = New-Object System.Drawing.Size -ArgumentList 432, 84
+$banner.BackColor = $cBg
+$banner.Add_Paint({
+    param($s, $e)
+    $g = $e.Graphics
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $rect = New-Object System.Drawing.RectangleF -ArgumentList 0, 0, ($s.Width - 1), ($s.Height - 1)
+    $path = New-RoundedPath $rect 10
+    $brush = New-Object System.Drawing.SolidBrush $cCardCur
+    $g.FillPath($brush, $path)
+    $pen = New-Object System.Drawing.Pen $cAccent, 1
+    $g.DrawPath($pen, $path)
+    $brush.Dispose(); $pen.Dispose(); $path.Dispose()
+})
+$form.Controls.Add($banner)
+
+$bannerTag = New-Object System.Windows.Forms.Label
+$bannerTag.Text = '当前使用'
+$bannerTag.Font = $fontSmall
+$bannerTag.ForeColor = $cAccent
+$bannerTag.Location = New-Object System.Drawing.Point -ArgumentList 16, 12
+$bannerTag.Size = New-Object System.Drawing.Size -ArgumentList 280, 18
+$bannerTag.BackColor = $cCardCur
+$banner.Controls.Add($bannerTag)
+
+$bannerName = New-Object System.Windows.Forms.Label
+$bannerName.Text = '未登录'
+$bannerName.Font = New-Object System.Drawing.Font -ArgumentList 'Microsoft YaHei UI', 12, ([System.Drawing.FontStyle]::Bold)
+$bannerName.ForeColor = $cText
+$bannerName.Location = New-Object System.Drawing.Point -ArgumentList 16, 30
+$bannerName.Size = New-Object System.Drawing.Size -ArgumentList 240, 26
+$bannerName.BackColor = $cCardCur
+$banner.Controls.Add($bannerName)
+
+$bannerDetail = New-Object System.Windows.Forms.Label
+$bannerDetail.Text = ''
+$bannerDetail.Font = $fontSmall
+$bannerDetail.ForeColor = $cMuted
+$bannerDetail.Location = New-Object System.Drawing.Point -ArgumentList 16, 56
+$bannerDetail.Size = New-Object System.Drawing.Size -ArgumentList 396, 18
+$bannerDetail.BackColor = $cCardCur
+$banner.Controls.Add($bannerDetail)
+
+# 账号列表
+$listPanel = New-Object System.Windows.Forms.FlowLayoutPanel
+$listPanel.Location = New-Object System.Drawing.Point -ArgumentList 16, 164
+$listPanel.Size = New-Object System.Drawing.Size -ArgumentList 432, 402
+$listPanel.BackColor = $cBg
+$listPanel.FlowDirection = [System.Windows.Forms.FlowDirection]::TopDown
+$listPanel.WrapContents = $false
+$listPanel.AutoScroll = $true
+$listPanel.Padding = New-Object System.Windows.Forms.Padding -ArgumentList 0, 0, 4, 0
+$form.Controls.Add($listPanel)
+
+$emptyLabel = New-Object System.Windows.Forms.Label
+$emptyLabel.Text = '还没有缓存的账号。点下方「添加账号」登录一个。'
+$emptyLabel.ForeColor = $cMuted
+$emptyLabel.Font = $fontBase
+$emptyLabel.Size = New-Object System.Drawing.Size -ArgumentList 400, 40
+$emptyLabel.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+
+# 底部：合并开关 + 操作按钮
+
+function New-FlatButton([string]$text, [int]$x, [int]$y, [int]$w, [int]$h, [bool]$primary) {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text = $text
+    $b.Location = New-Object System.Drawing.Point -ArgumentList $x, $y
+    $b.Size = New-Object System.Drawing.Size -ArgumentList $w, $h
+    $b.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $b.FlatAppearance.BorderSize = if ($primary) { 0 } else { 1 }
+    $b.FlatAppearance.BorderColor = $cBorder
+    $b.BackColor = if ($primary) { $cAccent } else { $cCard }
+    $b.ForeColor = if ($primary) { [System.Drawing.Color]::White } else { $cText }
+    $b.Font = $fontBase
+    $b.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $b.TabStop = $false
+    return $b
+}
+
+$btnAdd = New-FlatButton '＋ 添加账号' 16 610 104 36 $true
+$form.Controls.Add($btnAdd)
+
+$btnMergeAll = New-FlatButton '合并全部' 128 610 86 36 $false
+$form.Controls.Add($btnMergeAll)
+
+$btnCheckin = New-FlatButton '签到全部' 222 610 86 36 $false
+$form.Controls.Add($btnCheckin)
+
+$btnRefresh = New-FlatButton '刷新' 316 610 62 36 $false
+$form.Controls.Add($btnRefresh)
+
+$btnLog = New-FlatButton '日志' 386 610 62 36 $false
+$form.Controls.Add($btnLog)
+
+# 悬停提示：按钮文字太短，作用靠 tooltip 说清楚（只读不影响点击）
+$tip = New-Object System.Windows.Forms.ToolTip
+$tip.InitialDelay = 350
+$tip.ReshowDelay = 120
+$tip.AutoPopDelay = 20000
+$tip.ShowAlways = $true
+
+function Add-Hint($control, [string[]]$lines) {
+    if (-not $control) { return }
+    $tip.SetToolTip($control, ($lines -join [Environment]::NewLine))
+}
+
+Add-Hint $btnAdd @(
+    '添加一个新账号',
+    '会先备份当前登录态，再打开 WorkBuddy 登录页；登录成功后自动加入列表'
+)
+Add-Hint $btnMergeAll @(
+    '把其他所有账号的聊天记录并入当前账号',
+    '只搬不复制：合并后其他账号的对话数变成 0，切过去看不到',
+    '登录态不变；合并前自动备份数据库，可在 migration-backups 里回滚'
+)
+Add-Hint $btnCheckin @(
+    '签到全部账号：领今天的积分并刷新到期日',
+    '直连模式，不切号、不重启客户端，几秒完成；当天已领过自动跳过',
+    '按住 Shift 点击：只刷新积分和到期日，不领取'
+)
+Add-Hint $btnRefresh @(
+    '重新扫描本机账号',
+    '同时刷新每个账号的剩余积分与最近到期日'
+)
+Add-Hint $btnLog @(
+    '查看执行日志',
+    '记录每次切换、合并、签到的详细过程和报错'
+)
+
+# 合并开关：深色下原生复选框看不清，改用显式状态的按钮
+$btnMergeToggle = New-FlatButton '切换时合并聊天记录：开' 16 578 240 24 $false
+$btnMergeToggle.Font = $fontSmall
+$btnMergeToggle.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+$btnMergeToggle.Padding = New-Object System.Windows.Forms.Padding -ArgumentList 10, 0, 0, 0
+$form.Controls.Add($btnMergeToggle)
+Add-Hint $btnMergeToggle @(
+    '开启：切到别的账号时，把当前账号的对话一起搬过去',
+    '关闭：各账号的对话互相隔离，切换只换登录态'
+)
+
+function Update-MergeToggle {
+    if ($script:cfg.mergeOnSwitch) {
+        $btnMergeToggle.Text = '切换时合并聊天记录：开'
+        $btnMergeToggle.ForeColor = $cAccent
+        $btnMergeToggle.FlatAppearance.BorderColor = $cAccent
+    } else {
+        $btnMergeToggle.Text = '切换时合并聊天记录：关'
+        $btnMergeToggle.ForeColor = $cMuted
+        $btnMergeToggle.FlatAppearance.BorderColor = $cBorder
+    }
+}
+
+# 横幅右侧：客户端没开时启动它，开着时把窗口叫到前面
+$btnOpen = New-FlatButton '启动客户端' 322 28 94 30 $false
+$btnOpen.Visible = $false
+$banner.Controls.Add($btnOpen)
+$btnOpen.Add_Click({
+    if ($script:busy) { return }
+    # 先看是不是已经在跑：在跑就把窗口叫到前面，没跑才启动
+    $state = Activate-ClientWindow
+    switch ($state) {
+        'activated' {
+            Set-Status 'WorkBuddy 已切到最前' $cGreen
+            return
+        }
+        'no-window' {
+            Set-Status '找不到 WorkBuddy 窗口，也没能重新拉起；请从开始菜单启动一次' $cDanger
+            return
+        }
+        'relaunched' {
+            Set-Status '客户端没有可用窗口，已重新唤起，等几秒看窗口是否出来' $cAccent
+            return
+        }
+        'stuck' {
+            Set-Status '客户端没响应唤起，请点右下角托盘图标打开，或重启客户端' $cWarn
+            return
+        }
+        'blocked' {
+            Set-Status '窗口已还原，但系统没允许抢前台；再点一次或点任务栏图标' $cWarn
+            return
+        }
+    }
+    $cur = $script:accounts | Where-Object { $_.IsCurrent } | Select-Object -First 1
+    if (-not $cur) { Set-Status '当前没有登录账号，无法启动客户端' $cDanger; return }
+    Start-Action '正在用当前账号打开 WorkBuddy…' @('-Account', $cur.Uid.Substring(0, 8))
+})
+
+$status = New-Object System.Windows.Forms.Label
+$status.Text = ''
+$status.Font = $fontSmall
+$status.ForeColor = $cMuted
+$status.Location = New-Object System.Drawing.Point -ArgumentList 18, 654
+$status.Size = New-Object System.Drawing.Size -ArgumentList 430, 20
+$form.Controls.Add($status)
+
+# ———————————————————— 状态 ————————————————————
+$script:busy = $false
+$script:proc = $null
+$script:accounts = @()
+$script:stats = @{}
+
+function Set-Status([string]$text, [System.Drawing.Color]$color) {
+    $status.Text = $text
+    $status.ForeColor = if ($color) { $color } else { $cMuted }
+    [System.Windows.Forms.Application]::DoEvents()
+}
+
+function Set-Busy([bool]$busy) {
+    $script:busy = $busy
+    $btnAdd.Enabled = -not $busy
+    $btnMergeAll.Enabled = -not $busy
+    $btnCheckin.Enabled = -not $busy
+    $btnRefresh.Enabled = -not $busy
+    $btnMergeToggle.Enabled = -not $busy
+    if ($btnOpen.Visible) { $btnOpen.Enabled = -not $busy }
+}
+
+# ——找 WorkBuddy.exe：换机器时安装路径可能不同——
+function Resolve-ClientExe {
+    $candidates = @(
+        'C:\Program Files\WorkBuddy\WorkBuddy.exe',
+        'C:\Program Files (x86)\WorkBuddy\WorkBuddy.exe',
+        (Join-Path $env:LOCALAPPDATA 'Programs\WorkBuddy\WorkBuddy.exe')
+    )
+    try {
+        $p = Get-Process -Name 'WorkBuddy' -ErrorAction Stop | Where-Object { $_.Path } | Select-Object -First 1
+        if ($p) { $candidates = @($p.Path) + $candidates }
+    } catch { }
+    foreach ($root in @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WorkBuddy.exe',
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WorkBuddy.exe')) {
+        try {
+            if (Test-Path $root) {
+                $v = (Get-ItemProperty -Path $root -ErrorAction Stop).'(default)'
+                if ($v) { $candidates += $v.Trim('"') }
+            }
+        } catch { }
+    }
+    foreach ($c in $candidates) { if ($c -and (Test-Path $c)) { return $c } }
+    return $null
+}
+
+function Test-ClientRunning {
+    return (@(Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue).Count -gt 0)
+}
+
+<#
+启动 WorkBuddy.exe。
+必须清掉 ELECTRON_RUN_AS_NODE：账号中心如果是从 WorkBuddy 派生的环境里拉起来的，
+这个变量会让 WorkBuddy.exe 以纯 Node 运行，进程秒退、窗口永远出不来。
+#>
+function Start-ClientExe([string]$exe) {
+    if (-not ($exe -and (Test-Path $exe))) { return $false }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.WorkingDirectory = Split-Path -Parent $exe
+    $psi.UseShellExecute = $false
+    foreach ($k in @('ELECTRON_RUN_AS_NODE', 'ELECTRON_NO_ATTACH_CONSOLE', 'NODE_OPTIONS')) {
+        try { $psi.EnvironmentVariables.Remove($k) } catch { }
+    }
+    try {
+        [void][System.Diagnostics.Process]::Start($psi)
+        return $true
+    } catch {
+        Add-LauncherLog ('启动客户端失败: ' + $_.Exception.Message)
+        return $false
+    }
+}
+
+# ——把已经在跑的客户端窗口叫出来（含缩到托盘的情况）——
+function Initialize-WindowApi {
+    if ('WbInterop.Window' -as [type]) { return }
+    Add-Type -Namespace WbInterop -Name Window -MemberDefinition @'
+public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+[DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+[DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+[DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+[DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+[DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+
+public static IntPtr[] TopWindowsOf(uint pid) {
+    System.Collections.Generic.List<IntPtr> list = new System.Collections.Generic.List<IntPtr>();
+    EnumWindows(delegate(IntPtr h, IntPtr l) {
+        uint p = 0;
+        GetWindowThreadProcessId(h, out p);
+        if (p == pid) { list.Add(h); }
+        return true;
+    }, IntPtr.Zero);
+    return list.ToArray();
+}
+
+public static string TitleOf(IntPtr h) {
+    System.Text.StringBuilder sb = new System.Text.StringBuilder(512);
+    GetWindowText(h, sb, 512);
+    return sb.ToString();
+}
+
+public static string ClassOf(IntPtr h) {
+    System.Text.StringBuilder sb = new System.Text.StringBuilder(256);
+    GetClassName(h, sb, 256);
+    return sb.ToString();
+}
+'@
+}
+
+function Add-LauncherLog([string]$text) {
+    try {
+        $line = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') + ' [窗口] ' + $text
+        Add-Content -Path $logFile -Value $line -Encoding UTF8
+    } catch { }
+}
+
+<#
+列出 WorkBuddy 的所有顶层窗口，**包括缩到托盘后被隐藏的**。
+MainWindowHandle 只认「可见且有标题」的窗口，托盘后它会变成 0，
+所以只靠 Get-Process 永远找不回来，必须用 EnumWindows 枚举。
+#>
+function Get-ClientWindows {
+    $procs = @(Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) { return @() }
+    Initialize-WindowApi
+    $out = @()
+    foreach ($p in $procs) {
+        try {
+            foreach ($h in [WbInterop.Window]::TopWindowsOf([uint32]$p.Id)) {
+                $title = ''
+                $cls = ''
+                $vis = $false
+                try { $title = [WbInterop.Window]::TitleOf($h) } catch { }
+                try { $cls = [WbInterop.Window]::ClassOf($h) } catch { }
+                try { $vis = [WbInterop.Window]::IsWindowVisible($h) } catch { }
+                # 只要 Electron 的窗口类；MSCTFIME UI / Default IME 这些输入法辅助窗有自己的标题，必须排除
+                if ($cls -notlike 'Chrome_WidgetWin*') { continue }
+                # 无标题的 Chrome_WidgetWin_0 是后台隐藏窗（通知、预加载），不是主界面
+                if (-not $title -and $cls -ne 'Chrome_WidgetWin_1') { continue }
+                $out += [pscustomobject]@{
+                    Handle = $h
+                    Visible = $vis
+                    Title   = $title
+                    Class   = $cls
+                    ProcId  = $p.Id
+                }
+            }
+        } catch { }
+    }
+    return $out
+}
+
+<#
+把客户端窗口叫到前台，返回：
+  activated   已显示并置前
+  relaunched  窗口已销毁，重新拉起客户端并由它自己开窗
+  no-window   找不到窗口，也拉不起来
+  stuck       请求了客户端显示窗口，但它没响应（这时不要硬拉，硬拉会卡死）
+  blocked     Windows 不让抢前台（窗口已显示，但没拿到焦点）
+  not-running 根本没在跑，调用方该去启动它
+#>
+function Activate-ClientWindow {
+    $procs = @(Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) { return 'not-running' }
+    $exe = Resolve-ClientExe
+
+    $cands = @(Get-ClientWindows)
+    if ($cands.Count -eq 0) {
+        # 不是藏起来，而是窗口真的销毁了：再拉一次客户端
+        # WorkBuddy 用 requestSingleInstanceLock，新进程会把唤起转交给已在跑的主进程
+        if (Start-ClientExe $exe) {
+            Add-LauncherLog '没找到任何窗口，已重新拉起客户端（走单实例转交）'
+            return 'relaunched'
+        }
+        return 'no-window'
+    }
+
+    # 主界面类名固定是 Chrome_WidgetWin_1；先按它挑，再退而求其次
+    $main = @($cands | Where-Object { $_.Class -eq 'Chrome_WidgetWin_1' })
+    $win = $main | Where-Object { $_.Visible -and $_.Title } | Select-Object -First 1
+    if (-not $win) { $win = $main | Select-Object -First 1 }
+    if (-not $win) { $win = $cands | Where-Object { $_.Visible -and $_.Title } | Select-Object -First 1 }
+    if (-not $win) { $win = $cands | Select-Object -First 1 }
+
+    $h = $win.Handle
+    $wasHidden = -not $win.Visible
+
+    # 缩到托盘的窗口是 win.hide() 掉的：外部 ShowWindow 能把它变可见，
+    # 但 Electron 自己不知道窗口回来了，渲染进程仍在后台节流，界面就卡死不动。
+    # 所以这种情况不硬拉，而是再起一次客户端，走它的 second-instance → showOrCreateMainWindow()，
+    # 由它自己 show() 出来，渲染状态是正常的。
+    if ($wasHidden) {
+        if (-not ($exe -and (Test-Path $exe))) {
+            Add-LauncherLog '托盘唤起: 找不到 WorkBuddy.exe，无法请求客户端自己显示窗口'
+            return 'stuck'
+        }
+        try {
+            if (-not (Start-ClientExe $exe)) { return 'stuck' }
+            if (Wait-ClientWindowVisible $h 5000) {
+                [void][WbInterop.Window]::SetForegroundWindow($h)
+                Add-LauncherLog ('托盘唤起: handle=' + $h + ' 由客户端自己显示，标题=' + $win.Title)
+                return 'activated'
+            }
+            # 少数版本唤起会新建窗口（句柄变了），再找一次可见主窗
+            $now = @(Get-ClientWindows | Where-Object { $_.Class -eq 'Chrome_WidgetWin_1' -and $_.Visible })
+            if ($now.Count -gt 0) {
+                [void][WbInterop.Window]::SetForegroundWindow($now[0].Handle)
+                Add-LauncherLog ('托盘唤起: 新窗口 handle=' + $now[0].Handle + ' 已显示')
+                return 'activated'
+            }
+            Add-LauncherLog '托盘唤起: 客户端 5 秒内没有显示窗口，已放弃硬拉（硬拉会导致界面卡死）'
+            return 'stuck'
+        } catch {
+            Add-LauncherLog ('托盘唤起异常: ' + $_.Exception.Message)
+            return 'stuck'
+        }
+    }
+
+    try {
+        if ([WbInterop.Window]::IsIconic($h)) { [void][WbInterop.Window]::ShowWindow($h, 9) }
+        else { [void][WbInterop.Window]::ShowWindowAsync($h, 5) }
+
+        $ok = [WbInterop.Window]::SetForegroundWindow($h)
+        if (-not $ok) {
+            # 前台锁：把自己挂到当前前台窗口的输入队列上再抢，抢完解挂
+            $fgPid = [uint32]0
+            $fgThread = [WbInterop.Window]::GetWindowThreadProcessId([WbInterop.Window]::GetForegroundWindow(), [ref]$fgPid)
+            $me = [WbInterop.Window]::GetCurrentThreadId()
+            if ($fgThread -ne 0 -and $fgThread -ne $me) {
+                [void][WbInterop.Window]::AttachThreadInput($me, $fgThread, $true)
+                $ok = [WbInterop.Window]::SetForegroundWindow($h)
+                [void][WbInterop.Window]::AttachThreadInput($me, $fgThread, $false)
+            }
+        }
+        if (-not $ok) {
+            [void][WbInterop.Window]::BringWindowToTop($h)
+            $ok = [WbInterop.Window]::SetForegroundWindow($h)
+        }
+        Add-LauncherLog ('激活: handle=' + $h + ' 最小化=' + [bool]([WbInterop.Window]::IsIconic($h)) + ' 标题=' + $win.Title + ' 结果=' + $(if ($ok) { 'ok' } else { 'blocked' }))
+        if ($ok) { return 'activated' }
+        return 'blocked'
+    } catch {
+        Add-LauncherLog ('激活异常: ' + $_.Exception.Message)
+        return 'blocked'
+    }
+}
+
+<#
+等某个窗口变成可见（客户端自己 show 是非阻塞的，需要等一小会儿）。
+等待期间保持界面可响应。
+#>
+function Wait-ClientWindowVisible([IntPtr]$handle, [int]$timeoutMs = 4000) {
+    $deadline = (Get-Date).AddMilliseconds($timeoutMs)
+    while ((Get-Date) -lt $deadline) {
+        try {
+            if ([WbInterop.Window]::IsWindowVisible($handle)) { return $true }
+        } catch { }
+        Start-Sleep -Milliseconds 120
+        [System.Windows.Forms.Application]::DoEvents()
+    }
+    return $false
+}
+
+# ———————————————————— 渲染 ————————————————————
+function Render-Current {
+    $cur = $script:accounts | Where-Object { $_.IsCurrent } | Select-Object -First 1
+    $running = Test-ClientRunning
+    if (-not $cur) {
+        $bannerTag.Text = '当前使用'
+        $bannerName.Text = '未登录'
+        $bannerDetail.Text = '点「添加账号」登录一个账号，或从下方列表切换'
+        $btnOpen.Visible = $false
+        return
+    }
+    $bannerTag.Text = if ($running) { '当前使用 · 客户端运行中' } else { '当前使用 · 客户端未运行' }
+    $btnOpen.Visible = $true
+    $btnOpen.Text = if ($running) { '激活窗口' } else { '启动客户端' }
+    if ($running) {
+        Add-Hint $btnOpen @(
+            '把 WorkBuddy 主窗口叫出来',
+            '缩到托盘时由客户端自己开窗（不会卡死）；最小化会还原；窗口没了会重新拉起'
+        )
+    } else {
+        Add-Hint $btnOpen @(
+            '用当前账号打开 WorkBuddy',
+            '只启动，不换号、不合并聊天记录'
+        )
+    }
+    $btnOpen.Enabled = -not $script:busy
+    $bannerName.Text = Get-DisplayName $cur
+    $n = 0
+    if ($script:stats.ContainsKey($cur.Uid)) { $n = $script:stats[$cur.Uid] }
+    $exp = '登录态未知'
+    if ($cur.Expires) {
+        if ($cur.Expires -lt (Get-Date)) { $exp = '登录态已过期，切换后需重新登录' }
+        else { $exp = '登录态有效至 ' + $cur.Expires.ToString('MM-dd HH:mm') }
+    }
+    $bannerDetail.Text = ('{0} · {1} 条聊天记录 · {2}' -f $cur.Uid.Substring(0, 8), $n, $exp)
+}
+
+function New-AccountCard($acc) {
+    $card = New-Object System.Windows.Forms.Panel
+    $card.Size = New-Object System.Drawing.Size -ArgumentList 426, 88
+    $card.Margin = New-Object System.Windows.Forms.Padding -ArgumentList 0, 0, 0, 10
+    $card.BackColor = $cBg
+    $isCur = $acc.IsCurrent
+    $avatarColor = New-AvatarColor $acc.Uid
+    $displayName = Get-DisplayName $acc
+    # 卡片自绘需要的参数放 Tag，避免事件里依赖局部变量
+    $card.Tag = [pscustomobject]@{
+        Acc      = $acc
+        IsCur    = $isCur
+        Avatar   = $avatarColor
+        Initial  = $displayName.Substring(0, 1)
+        CardBg   = $cCard
+        Border   = $cBorder
+        Accent   = $cAccent
+    }
+
+    $card.Add_Paint({
+        param($s, $e)
+        $g = $e.Graphics
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
+        $t = $s.Tag
+        $rect = New-Object System.Drawing.RectangleF -ArgumentList 0, 0, ($s.Width - 1), ($s.Height - 1)
+        $path = New-RoundedPath $rect 10
+        $brush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]$t.CardBg)
+        $g.FillPath($brush, $path)
+        $brush.Dispose()
+        $lineColor = if ($t.IsCur) { [System.Drawing.Color]$t.Accent } else { [System.Drawing.Color]$t.Border }
+        $pen = New-Object System.Drawing.Pen -ArgumentList $lineColor, 1
+        $g.DrawPath($pen, $path)
+        $pen.Dispose(); $path.Dispose()
+
+        $av = New-Object System.Drawing.RectangleF -ArgumentList 16, 22, 44, 44
+        $ab = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]$t.Avatar)
+        $g.FillEllipse($ab, $av)
+        $ab.Dispose()
+        $tf = New-Object System.Drawing.StringFormat
+        $tf.Alignment = [System.Drawing.StringAlignment]::Center
+        $tf.LineAlignment = [System.Drawing.StringAlignment]::Center
+        $af = New-Object System.Drawing.Font -ArgumentList 'Microsoft YaHei UI', 13, ([System.Drawing.FontStyle]::Bold)
+        $g.DrawString($t.Initial, $af, [System.Drawing.Brushes]::White, $av, $tf)
+        $af.Dispose(); $tf.Dispose()
+    })
+
+    $nameLbl = New-Object System.Windows.Forms.Label
+    $nameLbl.Text = $displayName
+    $nameLbl.Font = $fontName
+    $nameLbl.ForeColor = $cText
+    $nameLbl.BackColor = $cCard
+    $nameLbl.Location = New-Object System.Drawing.Point -ArgumentList 72, 14
+    $nameLbl.Size = New-Object System.Drawing.Size -ArgumentList 220, 24
+    $nameLbl.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $nameLbl.Tag = $acc.Uid
+    $nameLbl.Add_Click({
+        param($s, $e)
+        Request-Rename $s.Tag
+    })
+    $card.Controls.Add($nameLbl)
+
+    $n = 0
+    if ($script:stats.ContainsKey($acc.Uid)) { $n = $script:stats[$acc.Uid] }
+
+    # 积分 / 最近到期：由 wbcheckin.py 读取一次后缓存（不需要签到，签到只影响当天 +100）
+    $ck = Get-Checkin $acc.Uid
+    $creditText = '积分待读取'
+    $creditColor = $cMuted
+    if ($ck -and -not $ck.error -and $null -ne $ck.total) {
+        $creditText = ('{0:N0} 分' -f [double]$ck.total)
+        if ($ck.days_left -ne $null) {
+            $d = [int]$ck.days_left
+            $creditText += (' · 最近到期 ' + ([string]$ck.earliest).Substring(5, 5) + ('（{0} 天）' -f $d))
+            if ($d -le 7) { $creditColor = $cDanger } elseif ($d -le 14) { $creditColor = $cWarn } else { $creditColor = $cMuted }
+        }
+    } elseif ($ck -and $ck.error) {
+        $creditText = '积分读取失败'
+    }
+
+    $credit = New-Object System.Windows.Forms.Label
+    $credit.Text = $creditText
+    $credit.Font = $fontSmall
+    $credit.ForeColor = $creditColor
+    $credit.BackColor = $cCard
+    $credit.Location = New-Object System.Drawing.Point -ArgumentList 72, 38
+    $credit.Size = New-Object System.Drawing.Size -ArgumentList 232, 18
+    $card.Controls.Add($credit)
+
+    $meta = New-Object System.Windows.Forms.Label
+    $meta.Text = ('{0} · {1} 条对话 · {2}' -f $acc.Uid.Substring(0, 8), $n, (Format-Ago $acc.Cached))
+    $meta.Font = $fontSmall
+    $meta.ForeColor = $cMuted
+    $meta.BackColor = $cCard
+    $meta.Location = New-Object System.Drawing.Point -ArgumentList 72, 57
+    $meta.Size = New-Object System.Drawing.Size -ArgumentList 232, 18
+    $card.Controls.Add($meta)
+
+    if ($isCur) {
+        $badge = New-Object System.Windows.Forms.Label
+        $badge.Text = '使用中'
+        $badge.Font = $fontSmall
+        $badge.ForeColor = $cGreen
+        $badge.BackColor = $cCard
+        $badge.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
+        $badge.Location = New-Object System.Drawing.Point -ArgumentList 306, 30
+        $badge.Size = New-Object System.Drawing.Size -ArgumentList 104, 26
+        $card.Controls.Add($badge)
+    } else {
+        $btn = New-FlatButton '切换' 318 29 92 30 $false
+        $btn.Tag = $acc.Uid
+        $btn.Add_Click({ param($s, $e) Request-Switch $s.Tag })
+        Add-Hint $btn @(
+            ('切换到「' + $acc.Label + '」'),
+            '约 20~40 秒，期间 WorkBuddy 会重启',
+            $(if ($script:cfg.mergeOnSwitch) { '当前账号的对话会一并搬过去（可在底部关闭）' } else { '只换登录态，不动聊天记录' })
+        )
+        $card.Controls.Add($btn)
+    }
+
+    return $card
+}
+
+function Render-List {
+    $listPanel.SuspendLayout()
+    $listPanel.Controls.Clear()
+    if ($script:accounts.Count -eq 0) {
+        $listPanel.Controls.Add($emptyLabel)
+    } else {
+        foreach ($acc in $script:accounts) {
+            $listPanel.Controls.Add((New-AccountCard $acc))
+        }
+    }
+    $listPanel.ResumeLayout()
+}
+
+function Refresh-All {
+    Set-Status '正在读取账号…'
+    $script:accounts = Get-AccountList
+    Load-Checkin
+    Update-AllCheckin
+    $script:stats = Get-SessionStats
+    Render-Current
+    Render-List
+    $total = 0
+    foreach ($v in $script:stats.Values) { $total += $v }
+    if ($script:accounts.Count -eq 0) {
+        Set-Status '未发现账号缓存'
+    } else {
+        Set-Status ('共 {0} 个账号，本地 {1} 条聊天记录' -f $script:accounts.Count, $total)
+    }
+}
+
+# ———————————————————— 交互：改名 ————————————————————
+function Request-Rename([string]$uid) {
+    if ($script:busy) { return }
+    $acc = $script:accounts | Where-Object { $_.Uid -eq $uid } | Select-Object -First 1
+    if (-not $acc) { return }
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = '账号备注名'
+    $dlg.ClientSize = New-Object System.Drawing.Size -ArgumentList 340, 132
+    $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.BackColor = $cBg
+    $dlg.ForeColor = $cText
+    $dlg.Font = $fontBase
+
+    $tip = New-Object System.Windows.Forms.Label
+    $tip.Text = '给这个账号起个名字，例如「工作号」「小号」'
+    $tip.ForeColor = $cMuted
+    $tip.Font = $fontSmall
+    $tip.Location = New-Object System.Drawing.Point -ArgumentList 16, 14
+    $tip.Size = New-Object System.Drawing.Size -ArgumentList 310, 18
+    $dlg.Controls.Add($tip)
+
+    $box = New-Object System.Windows.Forms.TextBox
+    $box.Location = New-Object System.Drawing.Point -ArgumentList 16, 38
+    $box.Size = New-Object System.Drawing.Size -ArgumentList 308, 26
+    $box.Text = Get-DisplayName $acc
+    $box.BackColor = $cCard
+    $box.ForeColor = $cText
+    $box.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+    $dlg.Controls.Add($box)
+
+    $ok = New-FlatButton '保存' 164 82 76 32 $true
+    $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $dlg.Controls.Add($ok)
+    $cancel = New-FlatButton '取消' 248 82 76 32 $false
+    $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.Controls.Add($cancel)
+    $dlg.AcceptButton = $ok
+    $dlg.CancelButton = $cancel
+
+    $box.SelectAll()
+    if ($dlg.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
+        Set-Label $uid $box.Text
+        Refresh-All
+    }
+    $dlg.Dispose()
+}
+
+# ———————————————————— 交互：执行脚本动作 ————————————————————
+function Start-Action([string]$label, [string[]]$arguments) {
+    if ($script:busy) { return }
+    if (-not (Test-Path $switchScript)) { Set-Status '找不到 switch-workbuddy.ps1' $cDanger; return }
+
+    Set-Busy $true
+    Set-Status $label $cAccent
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $psExe
+    $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $switchScript + '" ' + ($arguments -join ' ')
+    $psi.WorkingDirectory = $script:root
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    try {
+        $script:proc = [System.Diagnostics.Process]::Start($psi)
+    } catch {
+        Set-Busy $false
+        Set-Status ('启动失败: ' + $_.Exception.Message) $cDanger
+        return
+    }
+    $script:watch.Start()
+}
+
+function Request-Switch([string]$uid) {
+    if ($script:busy) { return }
+    $psArgs = @('-Account', $uid.Substring(0, 8))
+    if (-not $script:cfg.mergeOnSwitch) { $psArgs += '-NoMerge' }
+    $acc = $script:accounts | Where-Object { $_.Uid -eq $uid } | Select-Object -First 1
+    $name = if ($acc) { Get-DisplayName $acc } else { $uid.Substring(0, 8) }
+    Start-Action ('正在切换到 ' + $name + '…') $psArgs
+}
+
+# ———————————————————— 定时器：等待子进程结束 ————————————————————
+$script:watch = New-Object System.Windows.Forms.Timer
+$script:watch.Interval = 600
+$script:watch.Add_Tick({
+    if (-not $script:proc) { $script:watch.Stop(); return }
+    if (-not $script:proc.HasExited) { return }
+    $code = $script:proc.ExitCode
+    $script:watch.Stop()
+    $script:proc.Dispose()
+    $script:proc = $null
+    Set-Busy $false
+    Refresh-All
+    if ($code -eq 0) { Set-Status '完成' $cGreen } else { Set-Status '操作没有正常完成，点「日志」看详情' $cDanger }
+})
+
+# ———————————————————— 交互：按钮 ————————————————————
+$btnMergeToggle.Add_Click({
+    if ($script:busy) { return }
+    $script:cfg.mergeOnSwitch = -not $script:cfg.mergeOnSwitch
+    Save-Config
+    Update-MergeToggle
+})
+
+$btnRefresh.Add_Click({ if (-not $script:busy) { Refresh-All } })
+
+$btnLog.Add_Click({
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "运行日志 - $logFile"
+    $dlg.ClientSize = New-Object System.Drawing.Size -ArgumentList 620, 420
+    $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
+    $dlg.BackColor = $cBg
+    $dlg.ForeColor = $cText
+    $box = New-Object System.Windows.Forms.TextBox
+    $box.Multiline = $true
+    $box.ReadOnly = $true
+    $box.ScrollBars = [System.Windows.Forms.ScrollBars]::Both
+    $box.WordWrap = $false
+    $box.Font = New-Object System.Drawing.Font -ArgumentList 'Consolas', 9
+    $box.Location = New-Object System.Drawing.Point -ArgumentList 12, 12
+    $box.Size = New-Object System.Drawing.Size -ArgumentList 596, 360
+    $box.BackColor = $cCard
+    $box.ForeColor = $cText
+    $box.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+    if (Test-Path $logFile) {
+        $lines = Get-Content $logFile -Encoding UTF8 -ErrorAction SilentlyContinue
+        if ($lines.Count -gt 300) { $lines = $lines[($lines.Count - 300)..($lines.Count - 1)] }
+        $box.Text = ($lines -join "`r`n")
+    } else {
+        $box.Text = '（暂无日志）'
+    }
+    $box.SelectionStart = $box.Text.Length
+    $dlg.Controls.Add($box)
+    $close = New-FlatButton '关闭' 522 380 86 30 $false
+    $close.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $dlg.Controls.Add($close)
+    $dlg.AcceptButton = $close
+    [void]$dlg.ShowDialog($form)
+    $dlg.Dispose()
+})
+
+$btnMergeAll.Add_Click({
+    if ($script:busy) { return }
+    $cur = $script:accounts | Where-Object { $_.IsCurrent } | Select-Object -First 1
+    if (-not $cur) { Set-Status '当前没有登录账号，无法合并' $cDanger; return }
+    $msg = "把其他所有账号的聊天记录都合并到「" + (Get-DisplayName $cur) + "」？`r`n`r`n" +
+           '合并后这些对话只出现在当前账号里，其他账号打开就看不到了。' + "`r`n" +
+           '聊天正文文件不会删除，合并前也会自动备份数据库。'
+    $r = [System.Windows.Forms.MessageBox]::Show($msg, '合并全部聊天记录', 'YesNo', 'Question')
+    if ($r -ne 'Yes') { return }
+    Start-Action '正在汇总所有账号的聊天记录…' @('-MergeAll')
+})
+
+$btnAdd.Add_Click({
+    if ($script:busy) { return }
+    $msg = "接下来会退出当前登录态并打开 WorkBuddy 登录页，登录完成后新账号会自动加入列表。`r`n`r`n" +
+           '当前账号的登录态会先备份；如果你中途关掉客户端，会恢复原账号。'
+    $r = [System.Windows.Forms.MessageBox]::Show($msg, '添加账号', 'OKCancel', 'Information')
+    if ($r -ne 'OK') { return }
+    Start-Action '等待登录新账号（最多 180 秒）…' @('-AddAccount')
+})
+
+$btnCheckin.Add_Click({
+    if ($script:busy) { return }
+    if ($script:accounts.Count -eq 0) { Set-Status '没有可签到的账号' $cDanger; return }
+    # 按住 Shift 只读刷新：不领积分，只查余额和到期日
+    $readOnly = (([System.Windows.Forms.Control]::ModifierKeys -band [System.Windows.Forms.Keys]::Shift) -ne 0)
+    if ($readOnly) {
+        Start-Action '正在刷新积分…' @('-RefreshAll')
+        return
+    }
+    $msg = '接下来会替每个账号领一次今天的签到积分（每天 100 分）。' + "`r`n`r`n" +
+           '直连模式：不切号、不重启客户端，也不会打断正在进行的对话；通常几秒完成。' + "`r`n" +
+           '当天已领过的账号会自动跳过（幂等）。'
+    $r = [System.Windows.Forms.MessageBox]::Show($msg, '签到全部账号', 'OKCancel', 'Information')
+    if ($r -ne 'OK') { return }
+    Start-Action '正在逐个账号签到…' @('-CheckinAll')
+})
+
+# ———————————————————— 启动 ————————————————————
+Load-Config
+Update-MergeToggle
+
+$form.Add_Shown({
+    Refresh-All
+    if ($CapturePath) {
+        # 自绘控件用 DrawToBitmap 抓一张，用于检查排版
+        try {
+            $bmp = New-Object System.Drawing.Bitmap -ArgumentList $form.Width, $form.Height
+            $form.DrawToBitmap($bmp, (New-Object System.Drawing.Rectangle -ArgumentList 0, 0, $form.Width, $form.Height))
+            $bmp.Save($CapturePath, [System.Drawing.Imaging.ImageFormat]::Png)
+            $bmp.Dispose()
+        } catch { Set-Content -Path $selfTestLog -Value ('capture failed: ' + $_.Exception.Message) -Encoding UTF8 }
+    }
+    if ($SelfTest) {
+        try {
+            $info = 'accounts=' + $script:accounts.Count + '; status=' + $status.Text
+            Set-Content -Path $selfTestLog -Value $info -Encoding UTF8
+        } catch { }
+        $script:closeTimer = New-Object System.Windows.Forms.Timer
+        $script:closeTimer.Interval = 1500
+        $script:closeTimer.Add_Tick({ $script:closeTimer.Stop(); $form.Close() })
+        $script:closeTimer.Start()
+    }
+})
+
+$form.Add_FormClosed({
+    if ($script:proc -and -not $script:proc.HasExited) {
+        # 切换流程还在跑：不能杀，让它继续，只是界面关了
+    }
+})
+
+[void]$form.ShowDialog()

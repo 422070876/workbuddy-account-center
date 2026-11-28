@@ -1,22 +1,49 @@
-# WorkBuddy 双账号一键切换（含对话迁移）
+# WorkBuddy 多账号登录器（含聊天记录合并）
 
-Windows 桌面版 WorkBuddy 的登录态保存在一个全局唯一的文件里，无法同时登录两个账号。本工具通过切换这个登录态文件实现「一键换账号」，并在切换时**把当前账号的全部对话迁移到目标账号**，切换完成后对话直接出现在新账号的会话列表里。
+Windows 桌面版 WorkBuddy 的登录态保存在一个全局唯一的文件里，同一时间只能登录一个账号。本工具把这个登录态做成可切换的快照，于是本机可以缓存**任意多个账号**：
 
-- 桌面双击图标即切换，无需扫码或重新登录
-- 切换前自动备份数据库，失败可回滚
-- 切换中显示置顶提示窗，不会「点了没反应」
-- 防重复点击：切换进行中再次点击只提示，不会重复执行
-- 卡死自愈：超过 60 秒没有进展会自动强杀上一次切换进程并接手
+- 一个图形化「账号中心」，列出所有缓存账号，点一下就换号，不用扫码
+- 换号时自动把**当前账号的全部对话合并到目标账号**，聊天记录不会丢、也不用重新找
+- 想登录新账号时点「添加账号」，自动打开登录页，登录完自动登记进列表
+- 账号可以自定义备注名（工作号 / 小号 / 客户号……）
+- 每个账号显示**剩余积分**和**最近一次到期日**，一周内到期标红
+- 「签到全部」一键把每个账号的 Buddy 加油站签到领掉
+- 每次合并前自动备份数据库，失败可回滚
+
+> 之前桌面上那两个 `WorkBuddy 账号1` / `账号2` 快捷方式是本工具的单账号版入口，功能已被账号中心完全覆盖，可以删掉。
 
 ---
 
 ## 目录结构
 
 ```
-switch-workbuddy.ps1    主脚本：账号切换 + 对话迁移调度
-migrate-sessions.py     迁移脚本：修改 workbuddy.db 中的会话归属
-install-shortcuts.ps1   为每个已缓存账号生成桌面快捷方式
-README.md               本文件
+workbuddy-launcher.ps1   账号中心（GUI 登录器）：列表、切换、添加账号、合并、签到、改名
+switch-workbuddy.ps1     后台动作脚本：切换登录态 / 合并全部 / 添加账号 / 逐个签到
+migrate-sessions.py      数据库操作：统计各账号对话数、迁移会话归属
+wbcheckin.py             签到与积分查询：解出令牌后直连官方接口（回退 wbipc）
+wbcred.py                凭据层：借客户端运行时解密登录态、刷新令牌、HTTP 请求
+launch-hidden.vbs        无窗口启动器：桌面快捷方式指向它，全程不出现控制台黑框
+install-launcher.ps1     在桌面创建「WorkBuddy 账号中心」快捷方式
+install-shortcuts.ps1    旧版：为每个账号单独生成桌面快捷方式
+README.md                本文件
+```
+
+---
+
+## 为什么看不到黑框
+
+双击桌面图标不会弹出任何终端窗口，原因是三层都做了处理：
+
+| 层 | 做法 |
+|---|---|
+| 快捷方式 | 目标不是 `powershell.exe`，而是 `wscript.exe launch-hidden.vbs`；VBS 用 `Run(cmd, 0, false)` 拉起 PowerShell，**根本不分配控制台**（`-WindowStyle Hidden` 会先闪一下黑框，所以才不用它） |
+| 账号中心自身 | 万一你直接右键运行 `.ps1`，脚本启动第一件事就是 `ShowWindow(console, SW_HIDE)` 把自己那个控制台藏掉；从已经打开的终端里运行时不动你的窗口（按父进程判断） |
+| 子进程 | 所有外部程序（python、签到、合并）都通过 `CreateNoWindow` + 重定向输出启动，不会因为父进程没有控制台而各自新开一个黑框 |
+
+排查：如果双击没反应，先在终端里手动跑一次，看有没有报错：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\workbuddy-launcher.ps1
 ```
 
 ---
@@ -27,82 +54,243 @@ README.md               本文件
 |---|---|
 | 系统 | Windows 10 / 11 |
 | PowerShell | 5.1（系统自带） |
-| Python | 3.x，默认路径 `C:\python\anaconda3\python.exe`，找不到时会回退到 PATH 里的 `python.exe` |
-| WorkBuddy | 桌面版，默认安装路径 `C:\Program Files\WorkBuddy\WorkBuddy.exe` |
-
-如果 WorkBuddy 或 Python 装在别的位置，修改 `switch-workbuddy.ps1` 顶部的 `$exe` 和脚本中 `$py` 的探测路径即可。
+| Python | 3.x（默认探测 `C:\python\anaconda3\python.exe`，找不到就用 PATH 里的 `python.exe`） |
+| WorkBuddy | 桌面版，自动探测安装路径（默认 `C:\Program Files\WorkBuddy`，也认 `Program Files (x86)`、`%LOCALAPPDATA%\Programs` 和正在运行的进程路径） |
 
 ---
 
 ## 快速开始
 
-### 1. 先让 WorkBuddy 记住两个账号
+### 1. 先让 WorkBuddy 记住账号
 
-在 WorkBuddy 里正常登录账号 A，退出登录，再登录账号 B。每登录一次，凭据就会被缓存到：
+在 WorkBuddy 里正常登录一个账号。每登录一次，凭据会被缓存到：
 
 ```
 %LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info
 ```
 
-之后脚本才能在这两个账号之间切换。
+第二个及以后的账号，用账号中心的「＋ 添加账号」登录，不需要手动退登再登。
 
-### 2. 确认脚本能识别账号
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\switch-workbuddy.ps1 -List
-```
-
-输出示例：
-
-```
-当前账号: 1a2b3c4d-0000-4e5f-8a9b-0c1d2e3f4a5b
-[1] 7f8e9a0b-1111-4c2d-9e3f-5a6b7c8d9e0f  (缓存更新: 2026-11-19 15:06)
-[2] 1a2b3c4d-0000-4e5f-8a9b-0c1d2e3f4a5b  (缓存更新: 2026-11-19 15:07)
-```
-
-### 3. 生成桌面图标
+### 2. 生成桌面入口
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install-shortcuts.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install-launcher.ps1
 ```
 
-会在桌面生成 `WorkBuddy 账号1.lnk`、`WorkBuddy 账号2.lnk`，编号按 uid 升序排列。
+桌面出现 `WorkBuddy 账号中心.lnk`，双击即可。
 
-### 4. 双击图标使用
+> 想顺手清掉旧的两个账号图标，加 `-RemoveOld` 参数。
 
-| 当前账号 | 点击的图标 | 实际行为 |
-|---|---|---|
-| 账号2 | 账号2 | 只把 WorkBuddy 窗口激活到前台（没有窗口则启动），**不迁移** |
-| 账号2 | 账号1 | 关闭 WorkBuddy → 备份数据库 → 把账号2 的全部对话迁到账号1 → 换登录态 → 启动账号1 |
-| 未登录 / 无进程 | 任意账号 | 直接换登录态并启动对应账号，对话已在列表里 |
+### 3. 双击「WorkBuddy 账号中心」
+
+窗口从上到下：
+
+| 区域 | 说明 |
+|---|---|
+| 当前账号横幅 | 现在登录的是哪个账号、总共多少条对话、登录态有效期；右上角按钮有两种状态：客户端没跑时是「启动客户端」，正在跑时是「激活窗口」（最小化直接还原，缩到托盘则请求客户端自己开窗） |
+| 账号卡片列表 | 每个账号一张卡片：备注名、**剩余积分 · 最近到期日**、uid 前 8 位、对话条数、缓存时间；当前账号标「使用中」 |
+| 切换时合并聊天记录：开/关 | 决定换号时是否搬运对话，默认开 |
+| ＋ 添加账号 | 退出当前登录态 → 打开登录页 → 登录后自动登记 |
+| 合并全部 | 把其他所有账号的对话一次性汇总到当前账号 |
+| 签到全部 | 所有账号一次领完当天的积分并刷新到期日（直连模式，不切号、不重启客户端，几秒完成）；**按住 Shift 点击 = 只刷新不签到** |
+| 刷新 / 日志 | 重新扫描账号；查看每次操作的详细日志 |
+
+点卡片上的「切换」就换号（约 20~40 秒，期间 WorkBuddy 会重启，屏幕中央有小提示窗）。点卡片上的**名字**可以改名。
+
+底部每个按钮（含「合并全部」「签到全部」）和卡片上的「切换」都带**悬停提示**：鼠标停一下就会浮出说明，讲清楚这一下会发生什么、有没有副作用，不用回来翻文档。
 
 ---
 
-## 桌面图标的具体设置
+## 各种情况下的实际行为
 
-`install-shortcuts.ps1` 生成的快捷方式参数如下，方便手动照做：
+| 当前状态 | 你的操作 | 结果 |
+|---|---|---|
+| 已是账号 A | 点 A | 只把窗口激活到前台，不动数据 |
+| 账号 A | 点 B（合并开） | 关闭客户端 → 备份数据库 → A 的对话全部并入 B → 换登录态 → 启动 B |
+| 账号 A | 点 B（合并关） | 只换登录态，A 的对话留在 A，B 看到的是 B 自己的 |
+| 未登录 | 点任意账号 | 直接换登录态并启动，对话已在列表里 |
+| 客户端没开 | 打开账号中心 | 列表照常显示（读的是登录态文件，不依赖进程），横幅标「客户端未运行」 |
+| 客户端没开 | 点横幅「启动客户端」 | 用当前账号启动 WorkBuddy，不换号、不合并 |
+| 客户端开着 | 点横幅「激活窗口」 | 最小化：直接还原并置前。**缩到托盘：不去硬拉窗口**，而是重新执行一次 `WorkBuddy.exe`，让客户端自己 `show()`（单实例转交，约 0.6 秒），这样渲染进程不会停在后台节流状态、界面不会卡死。窗口彻底没了也走这条路 |
+| 客户端没开 | 点某个账号的「切换」 | 换登录态后启动该账号；跨账号合并在客户端未运行时反而更干净（没有文件占用） |
+| 任意 | 合并全部 | 其他账号的对话全部并入当前账号，登录态不变；客户端原本没开的话，合并完不会替你启动 |
 
-```powershell
-$shell = New-Object -ComObject WScript.Shell
-$lnk   = Join-Path ([Environment]::GetFolderPath('Desktop')) 'WorkBuddy 账号1.lnk'
-$sc    = $shell.CreateShortcut($lnk)
+---
 
-$sc.TargetPath       = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
-$sc.Arguments        = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\你的路径\switch-workbuddy.ps1" -Account 1a2b3c4d'
-$sc.WorkingDirectory = 'C:\你的路径'
-$sc.WindowStyle      = 7                     # 最小化，避免闪黑框
-$sc.IconLocation     = 'C:\Program Files\WorkBuddy\WorkBuddy.exe,0'
-$sc.Save()
+## 账号有 3 个以上时，聊天记录是怎么走的
+
+对话的归属只记在数据库的一条字段里（`sessions.user_id`），一条对话只能属于一个账号。所以「合并」是**搬移**，不是复制。
+
+默认开启合并时，效果是「对话跟着你走」：
+
+```
+账号1 有 3 条 ──切到账号2──▶ 账号2 变成 3+N 条（账号1 剩 0 条）
+账号2 有 5 条 ──切到账号3──▶ 账号3 变成 8+M 条（账号1、2 都剩 0 条）
 ```
 
-几个关键点：
+所以不管缓存了多少个账号，你随手切到哪个账号，之前所有的对话都在那儿，不会散落在不同账号里。想按用途隔离（工作号只放工作对话），就把底部的「切换时合并聊天记录」关掉。
 
-- **账号编号**：`install-shortcuts.ps1` 按 uid 升序生成 `账号1`、`账号2`，顺序可能和你心里的顺序不同，可以先跑 `-List` 对一下。
-- **`-Account` 参数**：只需要 uid 前缀（8 位即可），脚本按前缀匹配。
-- **`-WindowStyle Hidden`**：PowerShell 控制台不弹出；切换进度通过独立的置顶小提示窗显示。
-- **图标**：直接借用 WorkBuddy 自身的图标（`WorkBuddy.exe,0`）。想换图标时改 `IconLocation` 指向任意 `.ico` 或带图标的 exe。
-- **新增账号后**：重新运行 `install-shortcuts.ps1` 会重新生成全部图标，编号可能变化，旧的 `.lnk` 需要手动删掉。
-- **快捷方式失效的排查**：任务栏右键 PowerShell 手动执行 `switch-workbuddy.ps1 -Account <前缀>`，看是否有报错。
+「合并全部」是同一个动作的批量版：一次性把除当前账号外的所有账号清空并入当前账号。
+
+> 频道/多设备注意：合并后的会话 `transport` 会被重置为 `local`，属于本地会话，不会因为换号被同步到云端其他设备。
+
+---
+
+## 添加账号的流程
+
+点「＋ 添加账号」后：
+
+1. 关闭 WorkBuddy，把当前登录态备份成 `prelogin-<时间>.info`
+2. 把主登录态文件移走，客户端下次启动会停在登录页
+3. 自动启动 WorkBuddy，你在登录页扫码 / 手机号登录
+4. 检测到新的 `workbuddy-desktop.info` 出现 → 存成该账号的快照 → 提示「新账号已添加」
+5. 回到账号中心点「刷新」，新账号就在列表里，可以改个名字
+
+**中途反悔**：只要在登录完成前关掉 WorkBuddy，工具会自动把原来的登录态还原，等于什么都没发生。
+
+等待上限 180 秒；超时不影响已登录状态，刷新列表即可。
+
+---
+
+## 签到与积分到期
+
+WorkBuddy 的每日签到入口叫「Buddy加油站」（客户端左下角头像里），每天 100 分，连签有额外奖励。
+
+### 数据是怎么拿到的
+
+两条路，优先走第一条：
+
+**① 直连（默认）**——`wbcred.py` 把登录态里的 `accessToken` 解出来，然后用普通 HTTPS 调官方接口。令牌只在内存里，不落盘、不打印。整个过程不需要客户端在运行，也不需要切号。
+
+解密这一步借的是客户端**自带的运行时**：`WorkBuddy.exe -e <js>` 配 `ELECTRON_RUN_AS_NODE=1`，让 Electron 以纯 Node 跑一段脚本，通过内部原生存储 `electron_browser_workbuddy_storage` 拿到本机的静态密钥，解完就退出。隐藏窗口、1~2 秒、不影响正在运行的客户端。
+
+**② 宿主 IPC（回退）**——客户端开着时也可用 `%USERPROFILE%\.workbuddy\wbipc\endpoint.json` 的命名管道，让客户端代发请求并自动补鉴权头。直连不可用（比如换了客户端版本、密钥格式变了）时自动落到这条。
+
+用到的接口（两条路一样）：
+
+| 用途 | 接口 |
+|---|---|
+| 签到状态（今天签没签、连签天数） | `POST /v2/billing/meter/checkin-activity-status` |
+| 领取今日积分 | `POST /v2/billing/meter/daily-checkin` |
+| 剩余积分、套餐 | `POST /billing/meter/get-user-resource-summary` |
+| 每个积分包的到期时间 | `POST /billing/meter/get-user-resource-free-packages` |
+
+卡片上的「最近到期」= 所有**还有余额**的积分包里最早的那个到期时间。WorkBuddy 扣分时优先扣快过期的，所以这个日期就是积分开始蒸发的那天。
+
+颜色规则：≤7 天标红，8~14 天标黄，其余灰色。
+
+### 看积分 ≠ 签到（两件事，别混）
+
+**读取余额和到期时间不需要签到。** 上面四个接口里，只有 `daily-checkin` 会改数据；余额、到期日、签到状态全是只读查询。所以一天里可以随便看多少次，不会消耗或领取任何积分。
+
+而且读取**不依赖客户端状态**：
+
+| 想做什么 | 需不需要签到 | 需不需要开着客户端 |
+|---|---|---|
+| 看任意账号的积分/到期 | 不需要 | 不需要（打开登录器自动读全部） |
+| 领今天的 100 分 | 是 | 不需要 |
+
+只想看不领：
+
+```
+登录器：按住 Shift 点「签到全部」
+命令行：.\switch-workbuddy.ps1 -RefreshAll
+```
+
+### 多账号怎么签
+
+因为每个账号的令牌都能单独解出来，所以是**并行直连**，不是轮流换号：
+
+```
+解一次密钥 → 展开每个账号的登录态 → 各自发请求 → 汇总
+```
+
+实测 2 个账号约 2 秒，客户端不用重启，正在进行的对话不受影响。
+
+只有直连不可用时才回退到老办法：
+
+```
+对每个账号：切登录态 → 启客户端 → 走 wbipc 签到 → 下一个 → 切回原号
+```
+
+那时每个账号 20~40 秒，且会中断对话。日志里出现「回退到切号模式」就说明走了这条路。
+
+---
+
+## 账号备注名
+
+点卡片上的账号名即可修改，存在：
+
+```
+%LOCALAPPDATA%\WorkBuddySwitch\accounts.json
+```
+
+```json
+{
+  "mergeOnSwitch": true,
+  "accounts": {
+    "1a2b3c4d-0000-4e5f-8a9b-0c1d2e3f4a5b": { "label": "工作号" }
+  }
+}
+```
+
+`mergeOnSwitch` 就是界面上那个开关，跟着配置走。
+
+---
+
+## 命令行用法（不想开界面时）
+
+```powershell
+# 看当前账号和所有缓存账号（带备注名）
+.\switch-workbuddy.ps1 -List
+
+# 切到某个账号（uid 前缀 8 位即可），默认合并对话
+.\switch-workbuddy.ps1 -Account 1a2b3c4d
+
+# 只换登录态，不合并
+.\switch-workbuddy.ps1 -Account 1a2b3c4d -NoMerge
+
+# 把所有账号的对话汇总到当前账号
+.\switch-workbuddy.ps1 -MergeAll
+
+# 打开登录页添加新账号
+.\switch-workbuddy.ps1 -AddAccount
+
+# 逐个账号签到 + 刷新积分/到期（会反复重启客户端）
+.\switch-workbuddy.ps1 -CheckinAll
+
+# 只刷新积分/到期，不签到（同样要切号重启客户端）
+.\switch-workbuddy.ps1 -RefreshAll
+```
+
+签到脚本也可以单独跑（不指定账号就是客户端当前登录的那个）：
+
+```powershell
+python .\wbcheckin.py --status          # 只看积分和到期日，不改数据
+python .\wbcheckin.py --claim           # 签到并回报领取结果
+python .\wbcheckin.py --status --json   # JSON 输出，供其他程序用
+python .\wbcheckin.py --all             # 本机所有账号，一次查完
+python .\wbcheckin.py --all --claim     # 所有账号各领一次（幂等）
+python .\wbcheckin.py --ipc             # 强制走客户端通道（排查用）
+```
+
+凭据层自检：
+
+```powershell
+python .\wbcred.py --probe              # 运行时是否具备解密能力（不读密钥）
+python .\wbcred.py --sessions           # 列出本机登录态与有效期（不含令牌）
+```
+
+数据库层面单独操作：
+
+```powershell
+python .\migrate-sessions.py --stats                                   # 各账号对话数（JSON）
+python .\migrate-sessions.py --from <源uid> --to <目标uid> --dry-run    # 预演
+python .\migrate-sessions.py --from A B C --to D                       # 多源合并
+python .\migrate-sessions.py --all-to D                                # 全量合并
+```
+
+迁移是幂等的：重复执行时已经没有可迁移的会话，结果是 0 条。
 
 ---
 
@@ -113,26 +301,17 @@ WorkBuddy 的对话由两部分组成：
 | 内容 | 位置 | 是否与账号相关 |
 |---|---|---|
 | 会话索引（标题、时间、归属） | `~/.workbuddy/workbuddy.db` 的 `sessions` 表 | 是，`user_id` 字段 |
-| 对话正文（消息流） | `~/.workbuddy/projects/<工作区>/<会话ID>.jsonl` | 否，两个账号共用 |
+| 对话正文（消息流） | `~/.workbuddy/projects/<工作区>/<会话ID>.jsonl` | 否，所有账号共用 |
 
 所以迁移**不搬运任何正文文件**，只做三件事：
 
 1. 把 `sessions.user_id` 从源账号改成目标账号；
 2. 按目录路径把会话所属的空间映射到目标账号的同名空间；
-3. 目标账号没有对应空间时，复制一条空间记录（name、目录路径、排序等），保证对话仍按原空间分组显示。
+3. 目标账号没有对应空间时，复制一条空间记录，保证对话仍按原空间分组显示。
 
 同时按客户端官方的「安装会话」语义重置几个字段：`unread=0`、`transport='local'`、`project_id=NULL`、`buddy_snapshot_id=NULL`、`buddy_binding_json=NULL`，避免跨账号的绑定残留。
 
 **软删除的会话不迁移**，仍留在源账号。
-
-### 手工执行迁移
-
-```powershell
-python .\migrate-sessions.py --from <源uid> --to <目标uid> --dry-run   # 只看会迁多少条
-python .\migrate-sessions.py --from <源uid> --to <目标uid>             # 真正执行（会先备份）
-```
-
-迁移是幂等的：重复执行时已经没有可迁移的会话，结果是 0 条。
 
 ---
 
@@ -140,10 +319,13 @@ python .\migrate-sessions.py --from <源uid> --to <目标uid>             # 真�
 
 | 文件 | 路径 | 说明 |
 |---|---|---|
-| 切换日志 | `%LOCALAPPDATA%\WorkBuddySwitch\switch.log` | 每次切换的阶段、迁移条数、错误 |
+| 账号中心配置 | `%LOCALAPPDATA%\WorkBuddySwitch\accounts.json` | 备注名、合并开关 |
+| 切换日志 | `%LOCALAPPDATA%\WorkBuddySwitch\switch.log` | 每次操作的阶段、迁移条数、错误 |
 | 登录态快照 | `%LOCALAPPDATA%\WorkBuddySwitch\account-<uid前8位>.info` | 每个账号一份，**仅本机有效，勿外传** |
+| 添加账号前的备份 | `%LOCALAPPDATA%\WorkBuddySwitch\prelogin-<时间>.info` | 登录失败可手工还原 |
 | 切换状态 | `%LOCALAPPDATA%\WorkBuddySwitch\switching.lock` | 记录 PID、开始时间、最近进展、阶段 |
-| 数据库备份 | `~/.workbuddy/migration-backups\` | 每次迁移前自动备份，保留最近 10 份 |
+| 积分缓存 | `%LOCALAPPDATA%\WorkBuddySwitch\checkin.json` | 各账号最近一次取到的积分、到期日、连签天数 |
+| 数据库备份 | `~/.workbuddy/migration-backups\` | 每次合并前自动备份，保留最近 10 份 |
 
 ---
 
@@ -156,48 +338,68 @@ python .\migrate-sessions.py --from <源uid> --to <目标uid>             # 真�
 ```
 
 - 阶段推进时刷新 `updated`：`start → closed → migrated → auth → launching`
-- 切换过程中再次点击：读到 `updated` 距今不超过 60 秒 → 只弹「正在切换账号，请稍候…」，2.5 秒后自动消失
-- 超过 60 秒没有任何进展：判定为卡死，强制结束上一次的 PowerShell 进程（会先校验进程名和启动时间，防止 PID 复用误杀），清掉状态文件后由本次点击接手
-- 锁的释放放在 `finally` 中；即使进程被强杀，Windows 也会随句柄关闭释放锁，下次点击不会永久卡住
+- 处理过程中再次点击：读到 `updated` 距今不超过 60 秒 → 只弹「正在处理上一个操作」，2.5 秒后自动消失
+- 超过 60 秒没有任何进展：判定为卡死，强制结束上一次的 PowerShell 进程（先校验进程名和启动时间，防止 PID 复用误杀），由本次点击接手
+- 锁在 `finally` 释放；即使进程被强杀，Windows 也会随句柄关闭释放锁
 
-各阶段的时间上限：关闭客户端 28 秒、数据库写入 30 秒、等待主窗口 45 秒，所以正常切换不会被 60 秒阈值误杀。
+各阶段时间上限：关闭客户端 28 秒、数据库写入 30 秒、等待主窗口 45 秒，正常流程不会被 60 秒阈值误杀。
 
 ---
 
 ## 常见问题
 
-**双击图标没反应？**
-看 `%LOCALAPPDATA%\WorkBuddySwitch\switch.log` 最后几行。常见原因是执行策略拦截或 Python 路径不对，可改为在 PowerShell 里手动执行主脚本查看报错。
+**双击账号中心没反应？**
+先确认 `switch.log` 有无新内容；若界面都没出来，用 PowerShell 手动执行 `workbuddy-launcher.ps1` 看报错（常见是执行策略或脚本被杀软拦截）。
 
-**提示「对话迁移失败」，但账号还是切了？**
-这是设计行为：迁移失败不会阻塞账号切换，日志里会写明退出码。此时对话仍在源账号，可以修好 Python 后单独执行 `migrate-sessions.py` 补迁。
+**账号列表里少了一个账号？**
+说明本机没有它的登录态快照了（可能被清理过）。用「添加账号」重新登录那个账号即可，对话不会丢。
 
-**迁移后对话没出现？**
-1. 确认 WorkBuddy 是重启后的状态（切换流程会重启客户端）；
-2. 确认用的是目标账号（右上角看账号名）；
-3. 查日志里「已迁移 N 条会话」的数字。
+**换一台新电脑能用吗？**
+能，而且不需要任何配置：把这三个脚本（launcher / switch / migrate）拷过去，直接打开账号中心，它会自动扫到那台机器上正在登录的那个账号，显示成「账号1」。之后用「添加账号」登录第二个。
 
-**某个账号需要重新登录？**
-token 过期后客户端会要求重新登录，登录后正常使用，下次切走时脚本会自动刷新该账号的快照。
+需要注意三点：
 
-**客户端更新后脚本失效？**
-本工具依赖 WorkBuddy 内部的认证文件与数据库结构，大版本更新后可能失效，先看日志是否报「找不到数据库 / 未找到账号」。
+- 扫的是**当前 Windows 用户**的 `%LOCALAPPDATA%`。如果 WorkBuddy 是装在另一个 Windows 用户下，工具有权限也读不到，需要切到那个用户下运行。
+- 账号只认本机的登录痕迹：一台机器上没登录过的账号不会凭空出现（登录态是本机加密的，拷 `.info` 过去基本无效）。
+- 没有 Python 也能切号，但「会话条数」会显示 0、「合并」会被跳过（日志里会写警告）。装个 Python 3 即可。
 
-**想回到迁移前的状态？**
-把 `~/.workbuddy/migration-backups/` 里对应时间点的 `.db` 复制回 `~/.workbuddy/workbuddy.db`（先完全退出 WorkBuddy），会话归属就恢复了。
+**提示「合并失败」，但账号还是切了？**
+这是设计行为：合并失败不阻塞换号，日志里会写退出码。修好 Python 后可以单独跑 `migrate-sessions.py --all-to <当前uid>` 补合并。
+
+**合并后对话没出现？**
+1. 确认 WorkBuddy 是重启后的状态（流程会重启客户端）；
+2. 确认横幅里的当前账号是目标账号；
+3. 看日志里「已迁移 N 条会话」。
+
+**某个账号要重新登录？**
+token 过期后客户端会要求登录，登录完正常使用；下次切走时会自动刷新该账号的快照。
+
+**卡片上「积分待读取」？**
+说明这个账号的登录态读不出来：快照文件被删了、或者令牌过期且刷新失败。重新登录一次那个账号（或点「添加账号」）就会恢复。不是要你先签到。
+
+**签到失败了？**
+先看 `switch.log`。日志里写「刷新完成/签到完成（直连）」说明走的是直连；出现「回退到切号模式」说明直连不通，正在逐个重启客户端。常见原因：登录态过期（`wbcred.py --sessions` 看有效期）、客户端大版本改了密钥格式、网络不通。签到是幂等的，当天重复调用只会返回「今天已领取」。
+
+**想回到合并前的状态？**
+把 `~/.workbuddy/migration-backups/` 里对应时间点的 `.db` 复制回 `~/.workbuddy/workbuddy.db`（先完全退出 WorkBuddy）。
+
+**客户端大版本更新后失效？**
+本工具依赖内部的认证文件与数据库结构，大更新后可能失效。先看日志是否报「找不到数据库 / 未找到账号」。
 
 ---
 
 ## 卸载
 
-1. 删除桌面上的 `WorkBuddy 账号N.lnk`
+1. 删除桌面 `WorkBuddy 账号中心.lnk`
 2. 删除 `%LOCALAPPDATA%\WorkBuddySwitch` 目录
-3. 如需固定某个账号，直接在 WorkBuddy 内正常登录即可
+3. 想固定用某个账号，直接在 WorkBuddy 里正常登录即可
 
 ---
 
 ## 安全说明
 
 - 登录态快照包含本机加密的凭据，**只在本机使用，不要提交、上传或分享**（本仓库不包含任何 `.info` 文件）。
+- 直连模式下，脚本会在**内存**里解出 accessToken 用于发请求：不写入磁盘、不打印、不进日志，进程结束即销毁。`--ipc` 模式则完全不接触令牌（鉴权由客户端代加）。
+- 解密只发生在本机，密钥由客户端运行时提供，**不联网传输凭据**；脚本不做任何写回，不会改动客户端自己的登录态文件。
 - 本工具修改的是 WorkBuddy 的本地数据，属于非官方用法，请自行评估风险。
 - 使用本工具造成的账号登出、数据异常等情况由使用者自行承担。

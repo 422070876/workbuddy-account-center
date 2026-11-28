@@ -11,8 +11,14 @@ $authDir  = Join-Path $env:LOCALAPPDATA 'CodeBuddyExtension\Data\Public\auth'
 $mainFile = Join-Path $authDir 'workbuddy-desktop.info'
 $storeDir = Join-Path $env:LOCALAPPDATA 'WorkBuddySwitch'
 $script   = Join-Path $PSScriptRoot 'switch-workbuddy.ps1'
-$psExe    = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$vbs      = Join-Path $PSScriptRoot 'launch-hidden.vbs'
+$wscript  = Join-Path $env:SystemRoot 'System32\wscript.exe'
 $icon     = 'C:\Program Files\WorkBuddy\WorkBuddy.exe'
+
+if (-not (Test-Path $vbs)) {
+    Write-Error "未找到 $vbs（无窗口启动器）"
+    exit 1
+}
 
 function Get-Uid($path) {
     try {
@@ -49,10 +55,10 @@ foreach ($uid in ($known.Keys | Sort-Object)) {
     $i++
     $lnk = Join-Path $Desktop "WorkBuddy 账号$i.lnk"
     $shortcut = $shell.CreateShortcut($lnk)
-    $shortcut.TargetPath = $psExe
-    $shortcut.Arguments = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $script + '" -Account ' + $uid.Substring(0, 8)
+    $shortcut.TargetPath = $wscript
+    $shortcut.Arguments = '"' + $vbs + '" "' + $script + '" -Account ' + $uid.Substring(0, 8)
     $shortcut.WorkingDirectory = $PSScriptRoot
-    $shortcut.WindowStyle = 7
+    $shortcut.WindowStyle = 1
     if (Test-Path $icon) { $shortcut.IconLocation = "$icon,0" }
     $shortcut.Save()
     "已创建: $lnk  ->  $uid"
