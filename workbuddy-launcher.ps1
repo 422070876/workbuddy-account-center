@@ -887,7 +887,7 @@ function Render-Current {
 
 function New-AccountCard($acc) {
     $card = New-Object System.Windows.Forms.Panel
-    $card.Size = New-Object System.Drawing.Size -ArgumentList 426, 88
+    $card.Size = New-Object System.Drawing.Size -ArgumentList 426, 100
     $card.Margin = New-Object System.Windows.Forms.Padding -ArgumentList 0, 0, 0, 10
     $card.BackColor = $cBg
     $isCur = $acc.IsCurrent
@@ -920,7 +920,7 @@ function New-AccountCard($acc) {
         $g.DrawPath($pen, $path)
         $pen.Dispose(); $path.Dispose()
 
-        $av = New-Object System.Drawing.RectangleF -ArgumentList 16, 22, 44, 44
+        $av = New-Object System.Drawing.RectangleF -ArgumentList 16, 28, 44, 44
         $ab = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]$t.Avatar)
         $g.FillEllipse($ab, $av)
         $ab.Dispose()
@@ -937,7 +937,7 @@ function New-AccountCard($acc) {
     $nameLbl.Font = $fontName
     $nameLbl.ForeColor = $cText
     $nameLbl.BackColor = $cCard
-    $nameLbl.Location = New-Object System.Drawing.Point -ArgumentList 72, 14
+    $nameLbl.Location = New-Object System.Drawing.Point -ArgumentList 72, 20
     $nameLbl.Size = New-Object System.Drawing.Size -ArgumentList 220, 24
     $nameLbl.Cursor = [System.Windows.Forms.Cursors]::Hand
     $nameLbl.Tag = $acc.Uid
@@ -970,7 +970,7 @@ function New-AccountCard($acc) {
     $credit.Font = $fontSmall
     $credit.ForeColor = $creditColor
     $credit.BackColor = $cCard
-    $credit.Location = New-Object System.Drawing.Point -ArgumentList 72, 38
+    $credit.Location = New-Object System.Drawing.Point -ArgumentList 72, 44
     $credit.Size = New-Object System.Drawing.Size -ArgumentList 232, 18
     $card.Controls.Add($credit)
 
@@ -979,7 +979,7 @@ function New-AccountCard($acc) {
     $meta.Font = $fontSmall
     $meta.ForeColor = $cMuted
     $meta.BackColor = $cCard
-    $meta.Location = New-Object System.Drawing.Point -ArgumentList 72, 57
+    $meta.Location = New-Object System.Drawing.Point -ArgumentList 72, 65
     $meta.Size = New-Object System.Drawing.Size -ArgumentList 232, 18
     $card.Controls.Add($meta)
 
@@ -990,11 +990,11 @@ function New-AccountCard($acc) {
         $badge.ForeColor = $cGreen
         $badge.BackColor = $cCard
         $badge.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
-        $badge.Location = New-Object System.Drawing.Point -ArgumentList 306, 30
+        $badge.Location = New-Object System.Drawing.Point -ArgumentList 306, 22
         $badge.Size = New-Object System.Drawing.Size -ArgumentList 104, 26
         $card.Controls.Add($badge)
     } else {
-        $btn = New-FlatButton '切换' 318 29 92 30 $false
+        $btn = New-FlatButton '切换' 316 16 94 32 $false
         $btn.Tag = $acc.Uid
         $btn.Add_Click({ param($s, $e) Request-Switch $s.Tag })
         Add-Hint $btn @(
@@ -1005,7 +1005,303 @@ function New-AccountCard($acc) {
         $card.Controls.Add($btn)
     }
 
+    # 查看积分明细：当场拉一次最新数据，不切号、不签到
+    $btnCredit = New-FlatButton '查看积分' 316 56 94 32 $false
+    $btnCredit.Tag = $acc
+    $btnCredit.Add_Click({ param($s, $e) Request-Credit $s.Tag })
+    Add-Hint $btnCredit @(
+        ('查看「' + $acc.Label + '」的积分明细'),
+        '当场读取一次：各积分包的到期时间、剩余分值、来源',
+        '只读：不签到、不切换账号、不需要客户端在运行'
+    )
+    $card.Controls.Add($btnCredit)
+
     return $card
+}
+
+# ———————————————————— 交互：查看积分明细 ————————————————————
+<#
+给某个账号拉一次最新的积分数据（只读，不签到、不切号）。
+用 --auth 指定该账号自己的登录态文件，所以客户端开没开都能查。
+#>
+function Read-CreditDetail($acc) {
+    $py = Find-Py
+    if (-not $py -or -not (Test-Path $checkinPy)) { return $null }
+    $auth = Join-Path $storeDir ('account-' + $acc.Uid.Substring(0, 8) + '.info')
+    if (-not (Test-Path $auth)) {
+        if (Test-Path $acc.Path) { $auth = $acc.Path } else { return $null }
+    }
+    try {
+        $env:PYTHONIOENCODING = 'utf-8'
+        $raw = (Invoke-Hidden $py @($checkinPy, '--status', '--json', '--auth', $auth)).Output.Trim()
+        if (-not $raw) { return $null }
+        return ($raw | ConvertFrom-Json)
+    } catch {
+        return $null
+    }
+}
+
+function Show-CreditDetail($acc, $data) {
+    $uid = [string]$acc.Uid
+    $name = Get-DisplayName $acc
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = '积分明细 · ' + $name
+    $dlg.ClientSize = New-Object System.Drawing.Size -ArgumentList 512, 540
+    $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.ShowInTaskbar = $false
+    $dlg.BackColor = $cBg
+    $dlg.ForeColor = $cText
+    $dlg.Font = $fontBase
+
+    $ok = ($data -and $data.ok)
+
+    $title = New-Object System.Windows.Forms.Label
+    $title.Text = $name
+    $title.Font = $fontTitle
+    $title.ForeColor = $cText
+    $title.BackColor = $cBg
+    $title.Location = New-Object System.Drawing.Point -ArgumentList 16, 14
+    $title.Size = New-Object System.Drawing.Size -ArgumentList 480, 28
+    $dlg.Controls.Add($title)
+
+    $sub = New-Object System.Windows.Forms.Label
+    $sub.Text = if ($ok) {
+        ('账号 ' + $uid.Substring(0, 8) + ' · 读取于 ' + [string]$data.fetched_at)
+    } else {
+        ('账号 ' + $uid.Substring(0, 8) + ' · 读取失败')
+    }
+    $sub.Font = $fontSmall
+    $sub.ForeColor = $cMuted
+    $sub.BackColor = $cBg
+    $sub.Location = New-Object System.Drawing.Point -ArgumentList 16, 44
+    $sub.Size = New-Object System.Drawing.Size -ArgumentList 480, 18
+    $dlg.Controls.Add($sub)
+
+    $big = New-Object System.Windows.Forms.Label
+    $big.Font = New-Object System.Drawing.Font -ArgumentList 'Microsoft YaHei UI', 24, ([System.Drawing.FontStyle]::Bold)
+    $big.BackColor = $cBg
+    $big.Location = New-Object System.Drawing.Point -ArgumentList 16, 66
+    $big.Size = New-Object System.Drawing.Size -ArgumentList 480, 46
+    $dlg.Controls.Add($big)
+
+    $exp = New-Object System.Windows.Forms.Label
+    $exp.Font = $fontBase
+    $exp.BackColor = $cBg
+    $exp.Location = New-Object System.Drawing.Point -ArgumentList 16, 114
+    $exp.Size = New-Object System.Drawing.Size -ArgumentList 480, 20
+    $dlg.Controls.Add($exp)
+
+    $stat1 = New-Object System.Windows.Forms.Label
+    $stat1.Font = $fontSmall
+    $stat1.ForeColor = $cMuted
+    $stat1.BackColor = $cBg
+    $stat1.Location = New-Object System.Drawing.Point -ArgumentList 16, 140
+    $stat1.Size = New-Object System.Drawing.Size -ArgumentList 480, 18
+    $dlg.Controls.Add($stat1)
+
+    $stat2 = New-Object System.Windows.Forms.Label
+    $stat2.Font = $fontSmall
+    $stat2.ForeColor = $cMuted
+    $stat2.BackColor = $cBg
+    $stat2.Location = New-Object System.Drawing.Point -ArgumentList 16, 160
+    $stat2.Size = New-Object System.Drawing.Size -ArgumentList 480, 18
+    $dlg.Controls.Add($stat2)
+
+    $sect = New-Object System.Windows.Forms.Label
+    $sect.Text = '积分包明细（按到期时间从近到远）'
+    $sect.Font = $fontBase
+    $sect.ForeColor = $cText
+    $sect.BackColor = $cBg
+    $sect.Location = New-Object System.Drawing.Point -ArgumentList 16, 190
+    $sect.Size = New-Object System.Drawing.Size -ArgumentList 480, 20
+    $dlg.Controls.Add($sect)
+
+    foreach ($h in @(
+        @{ T = '到期时间'; X = 24; W = 150 },
+        @{ T = '剩余';     X = 180; W = 96 },
+        @{ T = '来源';     X = 280; W = 190 }
+    )) {
+        $hl = New-Object System.Windows.Forms.Label
+        $hl.Text = $h.T
+        $hl.Font = $fontSmall
+        $hl.ForeColor = $cMuted
+        $hl.BackColor = $cBg
+        $hl.Location = New-Object System.Drawing.Point -ArgumentList $h.X, 212
+        $hl.Size = New-Object System.Drawing.Size -ArgumentList $h.W, 18
+        $dlg.Controls.Add($hl)
+    }
+
+    $rowsHost = New-Object System.Windows.Forms.Panel
+    $rowsHost.Location = New-Object System.Drawing.Point -ArgumentList 16, 236
+    $rowsHost.Size = New-Object System.Drawing.Size -ArgumentList 480, 232
+    $rowsHost.BackColor = $cCard
+    $rowsHost.AutoScroll = $true
+    $dlg.Controls.Add($rowsHost)
+
+    if ($ok) {
+        $total = 0
+        if ($null -ne $data.plan.total_credits) { $total = [double]$data.plan.total_credits }
+        $big.Text = ('{0:N0} 分' -f $total)
+        $big.ForeColor = $cAccent
+
+        $days = $null
+        if ($null -ne $data.expiry.days_left) { $days = [int]$data.expiry.days_left }
+        if ($data.expiry.earliest) {
+            $amt = 0
+            if ($null -ne $data.expiry.earliest_amount) { $amt = [double]$data.expiry.earliest_amount }
+            $exp.Text = ('最近到期 ' + [string]$data.expiry.earliest + ('（还有 {0} 天，{1:N0} 分）' -f $days, $amt))
+            if ($days -le 7) { $exp.ForeColor = $cDanger }
+            elseif ($days -le 14) { $exp.ForeColor = $cWarn }
+            else { $exp.ForeColor = $cGreen }
+        } else {
+            $exp.Text = '没有查到未到期的积分包'
+            $exp.ForeColor = $cMuted
+        }
+
+        $s7 = 0; $s30 = 0
+        if ($null -ne $data.expiry.soon_7d) { $s7 = [double]$data.expiry.soon_7d }
+        if ($null -ne $data.expiry.soon_30d) { $s30 = [double]$data.expiry.soon_30d }
+        $stat1.Text = ('7 天内到期 {0:N0} 分 · 30 天内到期 {1:N0} 分' -f $s7, $s30)
+
+        $act = $data.activity
+        if ($act -and $act.active) {
+            $sign = if ($act.checked_today) { '今天已签' } else { '今天未签' }
+            $stat2.Text = ('今日签到：{0} · 连签 {1} 天 · 每日 +{2}' -f $sign, $act.streak_days, $act.daily_credit)
+        } else {
+            $stat2.Text = '今日签到：当前没有可签到的活动'
+        }
+
+        $items = @($data.packages)
+        if ($items.Count -eq 0) {
+            $none = New-Object System.Windows.Forms.Label
+            $none.Text = '没有未到期的积分包（已用完或已过期）'
+            $none.Font = $fontSmall
+            $none.ForeColor = $cMuted
+            $none.BackColor = $cCard
+            $none.Location = New-Object System.Drawing.Point -ArgumentList 12, 12
+            $none.Size = New-Object System.Drawing.Size -ArgumentList 440, 18
+            $rowsHost.Controls.Add($none)
+        } else {
+            $y = 8
+            foreach ($p in $items) {
+                $when = [string]$p.expire_text
+                if ($when.Length -ge 16) { $when = $when.Substring(0, 16) }
+                $amt = 0
+                if ($null -ne $p.remain) { $amt = [double]$p.remain }
+                $src = [string]$p.source
+                if (-not $src) { $src = [string]$p.name }
+                if (-not $src) { $src = '—' }
+
+                $c1 = New-Object System.Windows.Forms.Label
+                $c1.Text = $when
+                $c1.Font = $fontSmall
+                $c1.ForeColor = $cText
+                $c1.BackColor = $cCard
+                $c1.Location = New-Object System.Drawing.Point -ArgumentList 12, $y
+                $c1.Size = New-Object System.Drawing.Size -ArgumentList 150, 18
+                $rowsHost.Controls.Add($c1)
+
+                $c2 = New-Object System.Windows.Forms.Label
+                $c2.Text = ('{0:N0} 分' -f $amt)
+                $c2.Font = $fontSmall
+                $c2.ForeColor = $cGreen
+                $c2.BackColor = $cCard
+                $c2.Location = New-Object System.Drawing.Point -ArgumentList 168, $y
+                $c2.Size = New-Object System.Drawing.Size -ArgumentList 96, 18
+                $rowsHost.Controls.Add($c2)
+
+                $c3 = New-Object System.Windows.Forms.Label
+                $c3.Text = $src
+                $c3.Font = $fontSmall
+                $c3.ForeColor = $cMuted
+                $c3.BackColor = $cCard
+                $c3.Location = New-Object System.Drawing.Point -ArgumentList 268, $y
+                $c3.Size = New-Object System.Drawing.Size -ArgumentList 190, 18
+                $rowsHost.Controls.Add($c3)
+
+                $y += 24
+            }
+        }
+    } else {
+        $big.Text = '读取失败'
+        $big.ForeColor = $cDanger
+        $exp.Text = '可能是该账号的登录态已过期，重新登录一次后再查'
+        $exp.ForeColor = $cMuted
+        $stat1.Text = '不影响其他账号；积分缓存里已有的旧数据仍会照常显示'
+        $stat2.Text = ''
+        $none = New-Object System.Windows.Forms.Label
+        $none.Text = '没有取到数据'
+        $none.Font = $fontSmall
+        $none.ForeColor = $cMuted
+        $none.BackColor = $cCard
+        $none.Location = New-Object System.Drawing.Point -ArgumentList 12, 12
+        $none.Size = New-Object System.Drawing.Size -ArgumentList 440, 18
+        $rowsHost.Controls.Add($none)
+    }
+
+    $foot = New-Object System.Windows.Forms.Label
+    $foot.Text = '只读查询：不会签到、不会切换账号，也不需要客户端在运行'
+    $foot.Font = $fontSmall
+    $foot.ForeColor = $cMuted
+    $foot.BackColor = $cBg
+    $foot.Location = New-Object System.Drawing.Point -ArgumentList 16, 478
+    $foot.Size = New-Object System.Drawing.Size -ArgumentList 340, 18
+    $dlg.Controls.Add($foot)
+
+    $btnClose = New-FlatButton '关闭' 400 476 96 32 $true
+    $btnClose.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $dlg.Controls.Add($btnClose)
+    $dlg.AcceptButton = $btnClose
+    $dlg.CancelButton = $btnClose
+
+    [void]$dlg.ShowDialog($form)
+    $dlg.Dispose()
+}
+
+<# 点卡片上的「查看积分」：读一次 → 弹明细 → 顺手刷新卡片上的缓存 #>
+function Request-Credit($acc) {
+    if ($script:busy -or -not $acc) { return }
+    $name = Get-DisplayName $acc
+    Set-Status ('正在读取「' + $name + '」的积分…')
+    $oldCursor = [System.Windows.Forms.Cursor]::Current
+    [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
+    try {
+        [System.Windows.Forms.Application]::DoEvents()
+        $data = Read-CreditDetail $acc
+    } finally {
+        [System.Windows.Forms.Cursor]::Current = $oldCursor
+    }
+
+    Show-CreditDetail $acc $data
+
+    # 关掉弹窗后把新数据写回缓存，卡片上的「N 分 · 最近到期」立刻更新
+    if ($data -and $data.ok) {
+        $script:checkin[$acc.Uid] = [pscustomobject]@{
+            fetched_at    = $data.fetched_at
+            plan          = $data.plan.name
+            total         = $data.plan.total_credits
+            earliest      = $data.expiry.earliest
+            days_left     = $data.expiry.days_left
+            soon_7d       = $data.expiry.soon_7d
+            checked_today = $data.activity.checked_today
+            streak        = $data.activity.streak_days
+            claim         = $null
+            error         = $null
+        }
+        try {
+            $script:checkin | ConvertTo-Json -Depth 5 | Set-Content -Path $checkinFile -Encoding UTF8
+        } catch { }
+        Render-List
+        $total = 0
+        if ($null -ne $data.plan.total_credits) { $total = [double]$data.plan.total_credits }
+        Set-Status ('「{0}」{1:N0} 分 · 最近到期 {2}' -f $name, $total, $data.expiry.earliest)
+    } else {
+        Set-Status ('「' + $name + '」积分读取失败，登录态可能已过期')
+    }
 }
 
 function Render-List {
