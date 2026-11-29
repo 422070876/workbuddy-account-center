@@ -218,11 +218,32 @@ def collect(host, with_claim=False, uid=None):
         out["claim"] = claimed
 
     summary = (host.api("/billing/meter/get-user-resource-summary", {}) or {}).get("data") or {}
+    plan_name = summary.get("SubscriptionPackageName") or ""
     out["plan"] = {
-        "name": summary.get("SubscriptionPackageName") or "",
+        "name": plan_name,
         "paid": bool(summary.get("IsPaidUser")),
         "total_credits": float(summary.get("TotalCredits") or 0),
     }
+
+    # 积分构成：接口按来源分了四类，比逐个积分包更能说明「这些分是哪来的」
+    #   plan_base  套餐基础积分（体验版就是每月登录发放的 500）
+    #   plan_bonus 套餐赠送积分（会员权益）
+    #   addon      购买积分（加量包）
+    #   benefit    平台奖励积分（Buddy 加油站签到、成长计划等）
+    groups = []
+    for g in summary.get("CreditGroups") or []:
+        try:
+            groups.append({
+                "kind": g.get("Kind") or "",
+                "name": g.get("Name") or "",
+                "total": round(float(g.get("CycleTotalCapacity") or 0), 2),
+                "remain": round(float(g.get("CycleRemainCapacity") or 0), 2),
+                "used": round(float(g.get("CycleUsedCapacity") or 0), 2),
+                "count": int(g.get("TotalCount") or 0),
+            })
+        except (TypeError, ValueError):
+            continue
+    out["groups"] = groups
 
     codes = set(PACKAGE_CODES)
     for p in summary.get("Packages") or []:
@@ -247,13 +268,20 @@ def collect(host, with_claim=False, uid=None):
         if remain <= 0 or exp is None or exp <= datetime.now():
             continue
         attrs = {x.get("Key"): x.get("Value") for x in a.get("AccountAttributes") or []}
+        src = attrs.get("grantReason") or attrs.get("grantSource") or ""
+        # 没有发放来源 = 随订阅套餐发放（体验版就是每月登录送的那 500 分）
+        # 这类包到期时间通常很远，原先来源留空，在明细里看起来像「凭空多出来的分」
+        is_plan = not src
+        if is_plan:
+            src = (plan_name or '套餐') + ' · 每月发放'
         items.append({
             "expire": exp,
             "expire_text": exp.strftime("%Y-%m-%d %H:%M:%S"),
             "remain": round(remain, 2),
             "size": a.get("CycleCapacitySize"),
             "name": a.get("PackageName") or "",
-            "source": attrs.get("grantReason") or attrs.get("grantSource") or "",
+            "source": src,
+            "plan_pack": is_plan,
             "resource_id": a.get("ResourceId"),
         })
 
@@ -325,8 +353,12 @@ def build_host(args):
 def print_result(result, claim_wanted):
     a, e = result["activity"], result["expiry"]
     plan = result["plan"]
-    print("套餐      : %s" % (plan["name"] or "未知"))
+    print("套餐      : %s%s" % (plan["name"] or "未知", "" if plan["paid"] else "（非会员）"))
     print("剩余积分  : %.0f" % plan["total_credits"])
+    for g in result.get("groups") or []:
+        if g["total"] <= 0 and g["remain"] <= 0:
+            continue
+        print("  %-10s: %.0f / %.0f（%d 笔）" % (g["name"] or g["kind"], g["remain"], g["total"], g["count"]))
     if a["active"]:
         print("加油站    : %s（%s）" % (a["theme"], "今天已签" if a["checked_today"] else "今天未签"))
         print("连续签到  : %d 天，本次可领 %d" % (a["streak_days"], a["daily_credit"]))

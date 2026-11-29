@@ -1047,7 +1047,7 @@ function Show-CreditDetail($acc, $data) {
 
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = '积分明细 · ' + $name
-    $dlg.ClientSize = New-Object System.Drawing.Size -ArgumentList 512, 540
+    $dlg.ClientSize = New-Object System.Drawing.Size -ArgumentList 512, 600
     $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
     $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
     $dlg.MaximizeBox = $false
@@ -1116,7 +1116,7 @@ function Show-CreditDetail($acc, $data) {
     $sect.Font = $fontBase
     $sect.ForeColor = $cText
     $sect.BackColor = $cBg
-    $sect.Location = New-Object System.Drawing.Point -ArgumentList 16, 190
+    $sect.Location = New-Object System.Drawing.Point -ArgumentList 16, 300
     $sect.Size = New-Object System.Drawing.Size -ArgumentList 480, 20
     $dlg.Controls.Add($sect)
 
@@ -1130,14 +1130,14 @@ function Show-CreditDetail($acc, $data) {
         $hl.Font = $fontSmall
         $hl.ForeColor = $cMuted
         $hl.BackColor = $cBg
-        $hl.Location = New-Object System.Drawing.Point -ArgumentList $h.X, 212
+        $hl.Location = New-Object System.Drawing.Point -ArgumentList $h.X, 322
         $hl.Size = New-Object System.Drawing.Size -ArgumentList $h.W, 18
         $dlg.Controls.Add($hl)
     }
 
     $rowsHost = New-Object System.Windows.Forms.Panel
-    $rowsHost.Location = New-Object System.Drawing.Point -ArgumentList 16, 236
-    $rowsHost.Size = New-Object System.Drawing.Size -ArgumentList 480, 232
+    $rowsHost.Location = New-Object System.Drawing.Point -ArgumentList 16, 346
+    $rowsHost.Size = New-Object System.Drawing.Size -ArgumentList 480, 196
     $rowsHost.BackColor = $cCard
     $rowsHost.AutoScroll = $true
     $dlg.Controls.Add($rowsHost)
@@ -1173,6 +1173,74 @@ function Show-CreditDetail($acc, $data) {
             $stat2.Text = ('今日签到：{0} · 连签 {1} 天 · 每日 +{2}' -f $sign, $act.streak_days, $act.daily_credit)
         } else {
             $stat2.Text = '今日签到：当前没有可签到的活动'
+        }
+
+        # ——积分构成：接口按来源分好的四类，能看清哪些是每月登录给的、哪些是会员的——
+        $gTitle = New-Object System.Windows.Forms.Label
+        $gTitle.Text = '积分构成'
+        $gTitle.Font = $fontBase
+        $gTitle.ForeColor = $cText
+        $gTitle.BackColor = $cBg
+        $gTitle.Location = New-Object System.Drawing.Point -ArgumentList 16, 186
+        $gTitle.Size = New-Object System.Drawing.Size -ArgumentList 150, 18
+        $dlg.Controls.Add($gTitle)
+
+        $gPlan = [string]$data.plan.name
+        if (-not $gPlan) { $gPlan = '未知套餐' }
+        $gNote = New-Object System.Windows.Forms.Label
+        $gNote.Text = ($gPlan + $(if ($data.plan.paid) { ' · 会员' } else { ' · 非会员，会员积分不发放' }))
+        $gNote.Font = $fontSmall
+        $gNote.ForeColor = $cMuted
+        $gNote.BackColor = $cBg
+        $gNote.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
+        $gNote.Location = New-Object System.Drawing.Point -ArgumentList 170, 186
+        $gNote.Size = New-Object System.Drawing.Size -ArgumentList 326, 18
+        $dlg.Controls.Add($gNote)
+
+        $kindText = @{
+            'plan_base'  = '套餐基础积分（每月登录发放）'
+            'plan_bonus' = '套餐赠送积分（会员权益）'
+            'addon'      = '购买积分（加量包）'
+            'benefit'    = '平台奖励积分（签到 / 成长计划）'
+        }
+        $gy = 208
+        foreach ($g in @($data.groups)) {
+            $k = [string]$g.kind
+            $glabel = $kindText[$k]
+            if (-not $glabel) {
+                $glabel = if ($g.name) { [string]$g.name } else { $k }
+            }
+            $gt = 0.0; $gr = 0.0; $gc = 0
+            if ($null -ne $g.total) { $gt = [double]$g.total }
+            if ($null -ne $g.remain) { $gr = [double]$g.remain }
+            if ($null -ne $g.count) { $gc = [int]$g.count }
+            $ghas = ($gt -gt 0 -or $gr -gt 0)
+
+            $gl = New-Object System.Windows.Forms.Label
+            $gl.Text = $glabel
+            $gl.Font = $fontSmall
+            $gl.ForeColor = if ($ghas) { $cText } else { $cMuted }
+            $gl.BackColor = $cBg
+            $gl.Location = New-Object System.Drawing.Point -ArgumentList 24, $gy
+            $gl.Size = New-Object System.Drawing.Size -ArgumentList 250, 18
+            $dlg.Controls.Add($gl)
+
+            $gv = New-Object System.Windows.Forms.Label
+            if ($ghas) {
+                $gv.Text = ('{0:N0} / {1:N0} 分' -f $gr, $gt)
+                if ($gc -gt 1) { $gv.Text = $gv.Text + (' · ' + $gc + ' 笔') }
+            } else {
+                $gv.Text = '—'
+            }
+            $gv.Font = $fontSmall
+            $gv.ForeColor = if ($ghas) { $cGreen } else { $cMuted }
+            $gv.BackColor = $cBg
+            $gv.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
+            $gv.Location = New-Object System.Drawing.Point -ArgumentList 276, $gy
+            $gv.Size = New-Object System.Drawing.Size -ArgumentList 220, 18
+            $dlg.Controls.Add($gv)
+
+            $gy += 22
         }
 
         $items = @($data.packages)
@@ -1248,11 +1316,11 @@ function Show-CreditDetail($acc, $data) {
     $foot.Font = $fontSmall
     $foot.ForeColor = $cMuted
     $foot.BackColor = $cBg
-    $foot.Location = New-Object System.Drawing.Point -ArgumentList 16, 478
+    $foot.Location = New-Object System.Drawing.Point -ArgumentList 16, 558
     $foot.Size = New-Object System.Drawing.Size -ArgumentList 340, 18
     $dlg.Controls.Add($foot)
 
-    $btnClose = New-FlatButton '关闭' 400 476 96 32 $true
+    $btnClose = New-FlatButton '关闭' 400 552 96 32 $true
     $btnClose.DialogResult = [System.Windows.Forms.DialogResult]::OK
     $dlg.Controls.Add($btnClose)
     $dlg.AcceptButton = $btnClose
