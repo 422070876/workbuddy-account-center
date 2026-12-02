@@ -17,7 +17,9 @@ param(
 $launcher = Join-Path $PSScriptRoot 'workbuddy-launcher.ps1'
 $vbs      = Join-Path $PSScriptRoot 'launch-hidden.vbs'
 $wscript  = Join-Path $env:SystemRoot 'System32\wscript.exe'
-$icon     = 'C:\Program Files\WorkBuddy\WorkBuddy.exe'
+. (Join-Path $PSScriptRoot 'workbuddy-editions.ps1')
+$icon     = Get-WbEditionExe 'cn'
+if (-not $icon) { $icon = Get-WbEditionExe 'ai' }
 
 if (-not (Test-Path $launcher)) {
     Write-Error "未找到 $launcher"
@@ -40,7 +42,7 @@ $sc.Save()
 "已创建: $lnk"
 
 if ($RemoveOld) {
-    Get-ChildItem $Desktop -Filter 'WorkBuddy 账号*.lnk' -ErrorAction SilentlyContinue |
+    Get-ChildItem $Desktop -Filter 'WorkBuddy*.lnk' -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -ne 'WorkBuddy 账号中心.lnk' } |
         ForEach-Object {
             Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue

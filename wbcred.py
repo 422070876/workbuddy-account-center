@@ -32,6 +32,8 @@ import time
 import urllib.error
 import urllib.request
 
+import wb_editions
+
 CREATE_NO_WINDOW = 0x08000000
 
 # 让 Electron 以纯 Node 运行；stdio 传 JSON，避免命令行暴露内容
@@ -97,20 +99,33 @@ class CredError(RuntimeError):
 
 # ———————————————————— 定位客户端运行时 ————————————————————
 
-def find_runtime():
-    """按 环境变量 → 安装目录 → 注册表 的顺序找 WorkBuddy.exe。"""
-    override = os.environ.get("WORKBUDDY_EXE", "").strip()
-    if override:
-        if os.path.isfile(override):
-            return override
-        raise CredError("WORKBUDDY_EXE 指向的文件不存在: %s" % override)
+def find_runtime(edition="cn"):
+    """按 环境变量 → 安装目录 → 注册表 的顺序找对应版本的客户端 exe。
 
-    cands = [
-        r"C:\Program Files\WorkBuddy\WorkBuddy.exe",
-        r"C:\Program Files (x86)\WorkBuddy\WorkBuddy.exe",
-        os.path.expandvars(r"%LOCALAPPDATA%\Programs\WorkBuddy\WorkBuddy.exe"),
-        os.path.expandvars(r"%LOCALAPPDATA%\Programs\workbuddy\WorkBuddy.exe"),
-    ]
+    国际版必须用 WorkBuddyAI.exe，国内版必须用 WorkBuddy.exe；
+    用错版本会解不开对方的 atRestSecretKey。
+    """
+    cfg = wb_editions.config(edition)
+    if not cfg:
+        raise CredError("未知版本: %s" % edition)
+
+    # 环境变量优先级：版本专属 > 通用 WORKBUDDY_EXE
+    env_names = []
+    if edition == "ai":
+        env_names += ["WORKBUDDY_AI_EXE"]
+    else:
+        env_names += ["WORKBUDDY_CN_EXE"]
+    env_names += ["WORKBUDDY_EXE"]
+    for name in env_names:
+        override = os.environ.get(name, "").strip()
+        if override:
+            if os.path.isfile(override):
+                return override
+            raise CredError("%s 指向的文件不存在: %s" % (name, override))
+
+    cands = []
+    for p in cfg.get("installCandidates") or []:
+        cands.append(os.path.expandvars(p))
     for p in cands:
         if os.path.isfile(p):
             return p
@@ -119,25 +134,22 @@ def find_runtime():
         try:
             import winreg
             for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
-                for key in (r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WorkBuddy.exe",
-                            r"SOFTWARE\WorkBuddy"):
+                for name in cfg.get("appPaths") or []:
+                    key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\%s" % name
                     try:
                         with winreg.OpenKey(root, key) as k:
-                            for name in ("", "Path", "InstallPath", "InstallLocation"):
-                                try:
-                                    v = winreg.QueryValueEx(k, name)[0]
-                                except OSError:
-                                    continue
-                                if not v:
-                                    continue
-                                p = v if v.lower().endswith(".exe") else os.path.join(v, "WorkBuddy.exe")
+                            v = winreg.QueryValueEx(k, "")[0]
+                            if v:
+                                p = v.strip('"')
                                 if os.path.isfile(p):
                                     return p
                     except OSError:
                         continue
         except ImportError:
             pass
-    raise CredError("找不到 WorkBuddy 客户端，可用环境变量 WORKBUDDY_EXE 指定")
+
+    raise CredError("找不到 %s 客户端，可用环境变量 WORKBUDDY_%s_EXE 指定" %
+                    (wb_editions.label(edition), edition.upper()))
 
 
 def _run_helper(exe, payload, timeout=25):
@@ -166,12 +178,12 @@ def _run_helper(exe, payload, timeout=25):
         raise CredError("客户端运行时返回了无法解析的内容")
 
 
-def decrypt_many(values):
+def decrypt_many(values, edition="cn"):
     """一次子进程解多个信封，返回明文列表（失败项为 None）。"""
     values = [v for v in values]
     if not values:
         return []
-    exe = find_runtime()
+    exe = find_runtime(edition)
     res = _run_helper(exe, {"version": 1, "operation": "decrypt", "values": values})
     if not res.get("ok"):
         raise CredError("解密失败: %s" % res.get("reason", "未知"))
@@ -183,12 +195,13 @@ def decrypt_many(values):
     return out
 
 
-def probe():
-    exe = find_runtime()
+def probe(edition="cn"):
+    exe = find_runtime(edition)
     res = _run_helper(exe, {"version": 1, "operation": "probe"}, timeout=20)
     if not res.get("ok"):
         raise CredError("运行时探针失败: %s" % res.get("reason", "未知"))
-    return {"exe": exe, "electron": res.get("electron"), "keyId": res.get("keyId")}
+    return {"exe": exe, "electron": res.get("electron"), "keyId": res.get("keyId"),
+            "edition": edition}
 
 
 # ———————————————————— 读登录态 ————————————————————
@@ -202,12 +215,15 @@ def _field(value):
     return None, False
 
 
-def read_sessions(paths):
-    """批量读取登录态文件，返回 [{path, uid, domain, access_token, refresh_token, expires_at}]。
+def read_sessions(paths, edition=None):
+    """批量读取登录态文件，返回 [{path, edition, uid, domain, access_token, refresh_token, expires_at}]。
 
-    只做一次子进程调用，所有账号一起解。
+    不传 edition 时按文件名自动判断版本，并按版本分组解密；
+    因为国内版和国际版的 atRestSecretKey 只能由各自 exe 解开。
     """
-    meta, need = [], []
+    meta = []
+    groups = {}
+
     for p in paths:
         try:
             with open(p, "r", encoding="utf-8") as f:
@@ -216,38 +232,47 @@ def read_sessions(paths):
             continue
         auth = data.get("auth") or {}
         acct = data.get("account") or {}
-        at_raw, at_enc = _field(auth.get("accessToken"))
-        rt_raw, rt_enc = _field(auth.get("refreshToken"))
-        if not at_raw:
-            continue
+        ed = edition or wb_editions.infer_edition(p) or "cn"
+        cfg = wb_editions.config(ed) or {}
         item = {
             "path": p,
+            "edition": ed,
             "uid": acct.get("uid") or "",
-            "domain": auth.get("domain") or "www.workbuddy.cn",
+            "domain": auth.get("domain") or cfg.get("domain") or "www.workbuddy.cn",
             "expires_at": auth.get("expiresAt"),
             "at_slot": None,
             "rt_slot": None,
         }
+        group = groups.setdefault(ed, {"values": [], "slots": []})
+
+        at_raw, at_enc = _field(auth.get("accessToken"))
+        if not at_raw:
+            continue
         if at_enc:
-            item["at_slot"] = len(need)
-            need.append(at_raw)
+            item["at_slot"] = len(group["values"])
+            group["values"].append(at_raw)
+            group["slots"].append((item, "access_token", item["at_slot"]))
         else:
             item["access_token"] = at_raw
+
+        rt_raw, rt_enc = _field(auth.get("refreshToken"))
         if rt_raw:
             if rt_enc:
-                item["rt_slot"] = len(need)
-                need.append(rt_raw)
+                item["rt_slot"] = len(group["values"])
+                group["values"].append(rt_raw)
+                group["slots"].append((item, "refresh_token", item["rt_slot"]))
             else:
                 item["refresh_token"] = rt_raw
+
         meta.append(item)
 
-    if need:
-        plain = decrypt_many(need)
-        for it in meta:
-            if it["at_slot"] is not None:
-                it["access_token"] = plain[it["at_slot"]]
-            if it.get("rt_slot") is not None:
-                it["refresh_token"] = plain[it["rt_slot"]]
+    for ed, group in groups.items():
+        if not group["values"]:
+            continue
+        plain = decrypt_many(group["values"], edition=ed)
+        for item, kind, idx in group["slots"]:
+            item[kind] = plain[idx]
+
     return [m for m in meta if m.get("access_token")]
 
 
@@ -352,12 +377,14 @@ def main(argv):
     ap.add_argument("--probe", action="store_true", help="检查运行时是否具备解密能力")
     ap.add_argument("--sessions", action="store_true", help="列出本机登录态快照（不含令牌）")
     ap.add_argument("--status", metavar="UID前缀", help="直连查询该账号签到状态")
+    ap.add_argument("--edition", choices=wb_editions.ids(), default=None, help="只处理指定版本")
     args = ap.parse_args(argv[1:])
 
     if args.probe:
         try:
-            info = probe()
-            print("运行时: %s" % info["exe"])
+            info = probe(args.edition or "cn")
+            print("版本    : %s" % wb_editions.label(info["edition"]))
+            print("运行时  : %s" % info["exe"])
             print("Electron: %s" % info["electron"])
             print("密钥指纹: %s（仅前 16 位，不是密钥本身）" % info["keyId"])
             return 0
@@ -365,17 +392,11 @@ def main(argv):
             print("[失败] %s" % e)
             return 2
 
-    root = os.path.expandvars(r"%LOCALAPPDATA%\WorkBuddySwitch")
-    paths = []
-    cur = os.path.expandvars(r"%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info")
-    if os.path.isfile(cur):
-        paths.append(cur)
-    if os.path.isdir(root):
-        paths += sorted(os.path.join(root, f) for f in os.listdir(root)
-                        if f.startswith("account-") and f.endswith(".info"))
+    paths = [p for ed, p in wb_editions.iter_auth_files()
+             if args.edition is None or ed == args.edition]
 
     try:
-        sessions = read_sessions(paths)
+        sessions = read_sessions(paths, edition=args.edition)
     except CredError as e:
         print("[失败] %s" % e)
         return 2
@@ -386,19 +407,28 @@ def main(argv):
         for s in sessions:
             exp = s.get("expires_at")
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(exp / 1000.0)) if exp else "未知"
-            print("%s  %s  有效期至 %s  %s" % (s["uid"][:8], s["domain"], when,
-                                              "有刷新令牌" if s.get("refresh_token") else "无刷新令牌"))
+            print("%s  %s  %s  有效期至 %s  %s" % (
+                wb_editions.label(s.get("edition")), s["uid"][:8], s["domain"], when,
+                "有刷新令牌" if s.get("refresh_token") else "无刷新令牌"))
         return 0
 
     if args.status:
         want = args.status.lower()
-        hit = [s for s in sessions if s["uid"].lower().startswith(want)]
+        if args.edition:
+            hit = [s for s in sessions if s.get("edition") == args.edition and s["uid"].lower().startswith(want)]
+        else:
+            hit = [s for s in sessions if s["uid"].lower().startswith(want)]
         if not hit:
             print("找不到该账号的登录态")
             return 2
-        host = DirectHost(hit[0])
+        if len(hit) > 1 and len({s.get("edition") for s in hit}) > 1:
+            print("该前缀在两个版本都存在，请加 --edition cn|ai")
+            return 2
+        s = hit[0]
+        host = DirectHost(s)
         data = (host.api("/v2/billing/meter/checkin-activity-status", {}) or {}).get("data") or {}
-        print("账号      : %s" % hit[0]["uid"][:8])
+        print("版本      : %s" % wb_editions.label(s.get("edition")))
+        print("账号      : %s" % s["uid"][:8])
         print("今天已签  : %s" % ("是" if data.get("today_checked_in") else "否"))
         print("连续签到  : %s 天" % data.get("streak_days"))
         return 0

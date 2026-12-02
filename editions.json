@@ -1,0 +1,51 @@
+{
+  "cn": {
+    "label": "国内版",
+    "shortLabel": "国内",
+    "exeName": "WorkBuddy.exe",
+    "altExeNames": [],
+    "authFile": "workbuddy-desktop.info",
+    "snapshotPrefix": "account-",
+    "dataDir": ".workbuddy",
+    "domain": "www.workbuddy.cn",
+    "defaultModel": null,
+    "supportsCheckin": true,
+    "installCandidates": [
+      "C:\\Program Files\\WorkBuddy\\WorkBuddy.exe",
+      "C:\\Program Files (x86)\\WorkBuddy\\WorkBuddy.exe",
+      "%LOCALAPPDATA%\\Programs\\WorkBuddy\\WorkBuddy.exe",
+      "%LOCALAPPDATA%\\Programs\\workbuddy\\WorkBuddy.exe"
+    ],
+    "appPaths": [
+      "WorkBuddy.exe"
+    ]
+  },
+  "ai": {
+    "label": "国际版",
+    "shortLabel": "国际",
+    "exeName": "WorkBuddyAI.exe",
+    "altExeNames": [
+      "WorkBuddy AI.exe"
+    ],
+    "authFile": "workbuddy-desktop-ai.info",
+    "snapshotPrefix": "ai-account-",
+    "dataDir": ".workbuddy-ai",
+    "domain": "www.workbuddy.ai",
+    "defaultModel": "deepseek-v4.1-flash",
+    "supportsCheckin": false,
+    "installCandidates": [
+      "C:\\Apps\\WorkBuddyAI\\WorkBuddyAI.exe",
+      "C:\\Program Files\\WorkBuddyAI\\WorkBuddyAI.exe",
+      "C:\\Program Files\\WorkBuddy AI\\WorkBuddyAI.exe",
+      "C:\\Program Files\\WorkBuddy AI\\WorkBuddy AI.exe",
+      "C:\\Program Files\\WorkBuddyAI\\WorkBuddy AI.exe",
+      "%LOCALAPPDATA%\\Programs\\WorkBuddyAI\\WorkBuddyAI.exe",
+      "%LOCALAPPDATA%\\Programs\\WorkBuddy AI\\WorkBuddyAI.exe",
+      "%LOCALAPPDATA%\\Programs\\WorkBuddy AI\\WorkBuddy AI.exe"
+    ],
+    "appPaths": [
+      "WorkBuddyAI.exe",
+      "WorkBuddy AI.exe"
+    ]
+  }
+}

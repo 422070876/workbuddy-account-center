@@ -1,18 +1,27 @@
 ﻿#requires -Version 5.1
 <#
-WorkBuddy 本地账号一键切换 / 登录 / 会话合并
+WorkBuddy 本地账号一键切换 / 登录 / 会话合并（国内版 + 国际版）
 
 用法：
-  .\switch-workbuddy.ps1 -List                 列出已缓存的账号
-  .\switch-workbuddy.ps1 -Account 1a2b3c4d     切换到指定 uid 前缀的账号（默认把当前账号的对话合并过去）
-  .\switch-workbuddy.ps1 -Account 1a2b3c4d -NoMerge   只换登录态，不合并对话
-  .\switch-workbuddy.ps1 -MergeAll             把所有账号的对话汇总到当前账号
-  .\switch-workbuddy.ps1 -AddAccount           退出当前登录态，重新登录一个新账号
-  .\switch-workbuddy.ps1 -CheckinAll           所有账号签到并刷新积分/到期（直连，不切号不重启）
-  .\switch-workbuddy.ps1 -RefreshAll           只读刷新积分/到期，不签到（同样不切号）
+  .\switch-workbuddy.ps1 -List
+  .\switch-workbuddy.ps1 -Edition cn -Account 1a2b3c4d
+  .\switch-workbuddy.ps1 -Edition ai -Account 1a2b3c4d -FromEdition cn
+  .\switch-workbuddy.ps1 -Edition cn -Account 1a2b3c4d -NoMerge
+  .\switch-workbuddy.ps1 -Edition ai -MergeAll
+  .\switch-workbuddy.ps1 -Edition cn -AddAccount
+  .\switch-workbuddy.ps1 -CheckinAll
+  .\switch-workbuddy.ps1 -RefreshAll
+
+切换时会判断四种情况：
+  国内版 -> 国内版：原逻辑，只停国内版，合并国内版数据库。
+  国际版 -> 国际版：原逻辑，只停国际版，合并国际版数据库。
+  国内版 -> 国际版：只停国际版；按需把国内版当前账号的会话跨库导入国际版。
+  国际版 -> 国内版：只停国内版；按需把国际版当前账号的会话跨库导入国内版。
 #>
 param(
     [string]$Account,
+    [ValidateSet('cn', 'ai')][string]$Edition,
+    [ValidateSet('cn', 'ai')][string]$FromEdition,
     [switch]$List,
     [switch]$NoMerge,
     [switch]$MergeAll,
@@ -21,43 +30,14 @@ param(
     [switch]$RefreshAll
 )
 
-$authDir  = Join-Path $env:LOCALAPPDATA 'CodeBuddyExtension\Data\Public\auth'
-$mainFile = Join-Path $authDir 'workbuddy-desktop.info'
-$storeDir = Join-Path $env:LOCALAPPDATA 'WorkBuddySwitch'
-$stateFile = Join-Path $storeDir 'switching.lock'
-$logFile   = Join-Path $storeDir 'switch.log'
+. (Join-Path $PSScriptRoot 'workbuddy-editions.ps1')
+
+$authDir    = Get-WbAuthDir
+$storeDir   = Join-Path $env:LOCALAPPDATA 'WorkBuddySwitch'
+$stateFile  = Join-Path $storeDir 'switching.lock'
+$logFile    = Join-Path $storeDir 'switch.log'
 $configFile = Join-Path $storeDir 'accounts.json'
-$pyScript  = Join-Path $PSScriptRoot 'migrate-sessions.py'
-
-# ——找 WorkBuddy.exe：换机器时安装路径可能不同，先按常见位置和注册表探测——
-function Resolve-WorkBuddyExe {
-    $candidates = @(
-        'C:\Program Files\WorkBuddy\WorkBuddy.exe',
-        'C:\Program Files (x86)\WorkBuddy\WorkBuddy.exe',
-        (Join-Path $env:LOCALAPPDATA 'Programs\WorkBuddy\WorkBuddy.exe')
-    )
-    # 正在运行的进程路径最可靠
-    try {
-        $p = Get-Process -Name 'WorkBuddy' -ErrorAction Stop |
-            Where-Object { $_.Path } | Select-Object -First 1
-        if ($p) { $candidates = @($p.Path) + $candidates }
-    } catch { }
-    # 安装时写的 App Paths
-    foreach ($root in @(
-        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WorkBuddy.exe',
-        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WorkBuddy.exe')) {
-        try {
-            if (Test-Path $root) {
-                $v = (Get-ItemProperty -Path $root -ErrorAction Stop).'(default)'
-                if ($v) { $candidates += $v.Trim('"') }
-            }
-        } catch { }
-    }
-    foreach ($c in $candidates) { if ($c -and (Test-Path $c)) { return $c } }
-    return $candidates[0]
-}
-
-$exe = Resolve-WorkBuddyExe
+$pyScript   = Join-Path $PSScriptRoot 'migrate-sessions.py'
 
 New-Item -ItemType Directory -Path $storeDir -Force | Out-Null
 
@@ -183,26 +163,8 @@ function Invoke-Migration([string[]]$arguments) {
     foreach ($line in (($r.Output + "`n" + $r.Error) -split "`r?`n")) {
         if ($line.Trim()) { Write-SwitchLog ('  ' + $line) }
     }
-    if ($r.ExitCode -ne 0) { Write-SwitchLog ('警告: 对话合并失败（退出码 ' + $r.ExitCode + '）') ; return $false }
+    if ($r.ExitCode -ne 0) { Write-SwitchLog ('警告: 对话合并失败（退出码 ' + $r.ExitCode + '）'); return $false }
     return $true
-}
-
-function Start-WorkBuddyAndWait {
-    if (-not (Test-Path $exe)) {
-        Write-SwitchLog "错误: 未找到 $exe"
-        return $false
-    }
-    Start-Process $exe
-    Set-SwitchTip '正在启动 WorkBuddy…'
-    $deadline = (Get-Date).AddSeconds(45)
-    while ((Get-Date) -lt $deadline) {
-        $ui = Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue |
-            Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-        if ($ui) { return $true }
-        Start-Sleep -Milliseconds 300
-        [System.Windows.Forms.Application]::DoEvents()
-    }
-    return $false
 }
 
 function Get-AccountInfo($path) {
@@ -215,12 +177,21 @@ function Get-AccountInfo($path) {
     return $null
 }
 
+function Get-CurrentUid([string]$edition) {
+    $main = Get-WbMainFile $edition
+    if ($main -and (Test-Path $main)) {
+        $info = Get-AccountInfo $main
+        if ($info) { return $info.Uid }
+    }
+    return $null
+}
+
 # ——账号备注名：登录器里改的名字，切换提示和 -List 都用它——
 function Get-AccountLabels {
     $map = @{}
     if (Test-Path $configFile) {
         try {
-            $j = Get-Content $configFile -Raw -ErrorAction Stop | ConvertFrom-Json
+            $j = Get-Content $configFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
             if ($j.accounts) {
                 foreach ($p in $j.accounts.PSObject.Properties) {
                     if ($p.Value -and $p.Value.label) { $map[$p.Name] = [string]$p.Value.label }
@@ -231,18 +202,31 @@ function Get-AccountLabels {
     return $map
 }
 
-function Get-DisplayName([string]$uid) {
-    if ($script:labels -and $script:labels.ContainsKey($uid)) { return $script:labels[$uid] }
-    return ('账号' + $script:order[$uid])
+function Get-LabelFor([string]$edition, [string]$uid) {
+    $k = Get-WbAccountKey $edition $uid
+    if ($script:labels -and $script:labels.ContainsKey($k)) { return $script:labels[$k] }
+    # 兼容旧版 accounts.json（没有版本前缀，默认国内版）
+    if ($edition -eq 'cn' -and $script:labels -and $script:labels.ContainsKey($uid)) {
+        return $script:labels[$uid]
+    }
+    return $null
 }
 
-function Get-KnownAccounts {
+function Get-DisplayName([string]$edition, [string]$uid) {
+    $label = Get-LabelFor $edition $uid
+    if ($label) { return $label }
+    $k = Get-WbAccountKey $edition $uid
+    $n = if ($script:order.ContainsKey($k)) { $script:order[$k] } else { 0 }
+    return ('{0}账号{1}' -f (Get-WbEditionLabel $edition), $n)
+}
+
+function Get-KnownAccounts([string]$edition) {
     $known = @{}
     $candidates = @()
-    if (Test-Path $mainFile) { $candidates += $mainFile }
-    $candidates += Get-ChildItem $authDir -Filter 'workbuddy-desktop.*.info' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notlike '*tmp*' } | ForEach-Object { $_.FullName }
-    $candidates += Get-ChildItem $storeDir -Filter 'account-*.info' -ErrorAction SilentlyContinue |
+    $main = Get-WbMainFile $edition
+    if ($main -and (Test-Path $main)) { $candidates += $main }
+    $pattern = Get-WbSnapshotPattern $edition
+    $candidates += Get-ChildItem $storeDir -Filter $pattern -ErrorAction SilentlyContinue |
         ForEach-Object { $_.FullName }
 
     foreach ($p in $candidates) {
@@ -281,216 +265,307 @@ function Write-SwitchState([string]$stage) {
     } catch { }
 }
 
-$known  = Get-KnownAccounts
-$script:labels = Get-AccountLabels
-$current = if (Test-Path $mainFile) { (Get-AccountInfo $mainFile).Uid } else { $null }
-
-# 编号按 uid 升序，与旧版桌面快捷方式一致
-$script:order = @{}
-$i = 0
-foreach ($uid in ($known.Keys | Sort-Object)) { $i++; $script:order[$uid] = $i }
-
-if ($List -or (-not $Account -and -not $MergeAll -and -not $AddAccount -and -not $CheckinAll -and -not $RefreshAll)) {
-    "当前账号: $current"
-    foreach ($uid in ($known.Keys | Sort-Object)) {
-        $stamp = (Get-Item $known[$uid]).LastWriteTime.ToString('yyyy-MM-dd HH:mm')
-        $mark = if ($uid -eq $current) { ' *当前*' } else { '' }
-        "[$($script:order[$uid])] $uid  $(Get-DisplayName $uid)  (缓存更新: $stamp)$mark"
-    }
-    if (-not $List) { '用法: switch-workbuddy.ps1 -Account <uid前缀> [-NoMerge] | -MergeAll | -AddAccount' }
-    return
-}
-
-function Stop-WorkBuddyProcess {
-    $procs = @(Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue)
+function Stop-EditionProcess([string]$edition) {
+    $procs = @(Get-WbEditionProcesses $edition)
     if ($procs.Count -eq 0) { return $true }
-    Set-SwitchTip '正在关闭 WorkBuddy…'
+    Set-SwitchTip ('正在关闭' + (Get-WbEditionLabel $edition) + '…')
     foreach ($p in $procs) {
         try { if ($p.MainWindowHandle -ne 0) { [void]$p.CloseMainWindow() } } catch { }
     }
-    $deadline = (Get-Date).AddSeconds(8)
+    $deadline = (Get-Date).AddSeconds(3)
     while ((Get-Date) -lt $deadline) {
-        if (-not (Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue)) { return $true }
-        Start-Sleep -Milliseconds 400
+        if (-not (Test-WbEditionRunning $edition)) { return $true }
+        Start-Sleep -Milliseconds 300
         [System.Windows.Forms.Application]::DoEvents()
     }
-    Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue |
-        Stop-Process -Force -ErrorAction SilentlyContinue
-    $deadline = (Get-Date).AddSeconds(20)
+    foreach ($p in @(Get-WbEditionProcesses $edition)) {
+        try { $p | Stop-Process -Force -ErrorAction SilentlyContinue } catch { }
+    }
+    $deadline = (Get-Date).AddSeconds(4)
     while ((Get-Date) -lt $deadline) {
-        if (-not (Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue)) { return $true }
-        Start-Sleep -Milliseconds 400
+        if (-not (Test-WbEditionRunning $edition)) { return $true }
+        Start-Sleep -Milliseconds 300
         [System.Windows.Forms.Application]::DoEvents()
     }
     return $false
 }
 
-function Save-CurrentSnapshot {
-    if ($current -and (Test-Path $mainFile)) {
-        $snap = Join-Path $storeDir ('account-' + $current.Substring(0, 8) + '.info')
-        Copy-Item $mainFile $snap -Force -ErrorAction SilentlyContinue
+function Start-EditionAndWait([string]$edition) {
+    $exe = Get-WbEditionExe $edition
+    if (-not $exe) {
+        Write-SwitchLog ('错误: 未找到 ' + (Get-WbEditionLabel $edition) + ' 客户端')
+        return $false
     }
+    Start-Process $exe
+    Set-SwitchTip ('正在启动' + (Get-WbEditionLabel $edition) + '…')
+    # 客户端冷启动本身要几秒到十几秒，这里等窗口出现就返回，不再空耗 45 秒
+    $deadline = (Get-Date).AddSeconds(20)
+    while ((Get-Date) -lt $deadline) {
+        $ui = @(Get-WbEditionProcesses $edition) |
+            Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+        if ($ui) { return $true }
+        Start-Sleep -Milliseconds 300
+        [System.Windows.Forms.Application]::DoEvents()
+    }
+    return $false
+}
+
+function Activate-Edition([string]$edition, [string]$name) {
+    $procs = @(Get-WbEditionProcesses $edition)
+    $ui = $procs | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+    if ($ui) {
+        $activated = $false
+        try { $activated = [bool](New-Object -ComObject WScript.Shell).AppActivate($ui.Id) } catch { }
+        if ($activated) {
+            Set-SwitchTip ('已把 ' + (Get-WbEditionLabel $edition) + ' 切到最前')
+            Wait-WithTip 1
+            Close-SwitchTip
+            Write-SwitchLog ('激活窗口: ' + $name)
+        } else {
+            Show-BusyTip ('客户端已在运行，点任务栏图标可唤出') 2500
+            Write-SwitchLog '激活窗口失败（系统限制前台切换），已提示用户点任务栏图标'
+        }
+        return 0
+    }
+    if ($procs.Count -gt 0) {
+        Set-SwitchTip ('正在启动' + (Get-WbEditionLabel $edition) + '…')
+        foreach ($p in $procs) {
+            try { $p | Stop-Process -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        $deadline = (Get-Date).AddSeconds(15)
+        while ((Get-Date) -lt $deadline) {
+            if (-not (Test-WbEditionRunning $edition)) { break }
+            Start-Sleep -Milliseconds 400
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+    }
+    try {
+        $ok = Start-EditionAndWait $edition
+        if ($ok) {
+            Set-SwitchTip ('已启动' + (Get-WbEditionLabel $edition))
+            Wait-WithTip 1
+        } else {
+            Write-SwitchLog ('错误: 启动 ' + (Get-WbEditionLabel $edition) + ' 失败或超时')
+            Show-BusyTip ('启动' + (Get-WbEditionLabel $edition) + '失败，请检查安装路径') 3000
+        }
+    } finally {
+        Close-SwitchTip
+    }
+    return $(if ($ok) { 0 } else { 1 })
+}
+
+function Save-CurrentSnapshot([string]$edition, [string]$uid) {
+    $main = Get-WbMainFile $edition
+    if (-not $uid -or -not $main -or -not (Test-Path $main)) { return }
+    $snap = Get-WbSnapshotPath $edition $uid
+    if ($snap) { Copy-Item $main $snap -Force -ErrorAction SilentlyContinue }
 }
 
 # ————————————————————————————————————————————————
-# 动作 1：切换账号（默认把当前账号的对话一并合并到目标账号）
+# 动作 1：切换账号
 # ————————————————————————————————————————————————
-function Invoke-Switch([string]$accountPrefix) {
+function Invoke-Switch([string]$edition, [string]$accountPrefix, [string]$fromEdition) {
+    $known = $knownByEdition[$edition]
     $target = $known.Keys | Where-Object { $_ -like "$accountPrefix*" } | Select-Object -First 1
     if (-not $target) {
-        Write-SwitchLog "错误: 未找到账号 $accountPrefix"
-        Show-BusyTip "未找到账号: $accountPrefix" 2500
+        Write-SwitchLog ('错误: 未找到账号 ' + $accountPrefix)
+        Show-BusyTip ("未找到账号: $accountPrefix") 2500
         return 1
     }
-    $targetName = Get-DisplayName $target
+    $targetName = Get-DisplayName $edition $target
+    $current = Get-CurrentUid $edition
 
-    # 当前已是目标账号：不做任何迁移，只保证客户端窗口被拉起 / 叫到前面
+    if (-not $fromEdition -or -not (Get-WbEdition $fromEdition)) {
+        $fromEdition = Get-WbActiveEdition
+    }
+    $cross = ($fromEdition -ne $edition)
+    $merge = (-not $NoMerge)
+    $sourceCurrent = Get-CurrentUid $fromEdition
+
+    # 目标版本当前已经是这个账号
     if ($current -eq $target) {
-        $procs = @(Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue)
-        $ui = $procs | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-        if ($ui) {
-            $activated = $false
-            try { $activated = [bool](New-Object -ComObject WScript.Shell).AppActivate($ui.Id) } catch { }
-            if ($activated) {
-                Set-SwitchTip '已把 WorkBuddy 切到最前'
-                Wait-WithTip 1
-                Close-SwitchTip
-                Write-SwitchLog ('激活窗口: ' + $targetName)
-            } else {
-                # 后台进程抢前台会被系统拦下，别装作成功，直接告诉用户怎么办
-                Show-BusyTip 'WorkBuddy 已在运行，点任务栏图标可唤出' 2500
-                Write-SwitchLog '激活窗口失败（系统限制前台切换），已提示用户点任务栏图标'
+        # 同版本、或关闭了合并、或源版本没有登录账号：只保留目标版本窗口
+        if (-not $cross -or -not $merge -or -not $sourceCurrent) {
+            foreach ($ed in (Get-WbEditionIds)) {
+                if ($ed -ne $edition) { [void](Stop-EditionProcess $ed) }
             }
-            return 0
+            Set-WbActiveEdition $edition
+            return (Activate-Edition $edition $targetName)
         }
-        if ($procs.Count -gt 0) {
-            Set-SwitchTip '正在启动 WorkBuddy…'
-            $procs | Stop-Process -Force -ErrorAction SilentlyContinue
-            $deadline = (Get-Date).AddSeconds(15)
-            while ((Get-Date) -lt $deadline) {
-                if (-not (Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue)) { break }
-                Start-Sleep -Milliseconds 400
-                [System.Windows.Forms.Application]::DoEvents()
+
+        # 跨版本且目标版本已登录同一账号：不换登录态，只把源账号的对话合并过来
+        Write-SwitchState 'start'
+        Set-SwitchTip '正在合并对话…'
+        Write-SwitchLog ('跨版本合并: [' + (Get-WbEditionLabel $fromEdition) + '] ' +
+            $sourceCurrent.Substring(0, 8) + ' -> [' + (Get-WbEditionLabel $edition) + '] ' +
+            $target.Substring(0, 8) + '（目标版本已登录该账号，不换号）')
+
+        # 两个版本都关闭，保证源数据落盘、目标数据库不被占用
+        foreach ($ed in (Get-WbEditionIds)) {
+            if (-not (Stop-EditionProcess $ed)) {
+                Write-SwitchLog ('警告: ' + (Get-WbEditionLabel $ed) + ' 未能完全退出，对话迁移可能失败')
             }
         }
-        try {
-            $ok = Start-WorkBuddyAndWait
-            if ($ok) { Set-SwitchTip '已启动 WorkBuddy'; Wait-WithTip 1 }
-        } finally {
-            Close-SwitchTip
+        Write-SwitchState 'closed'
+        Save-CurrentSnapshot $edition $current
+        Save-CurrentSnapshot $fromEdition $sourceCurrent
+
+        # 目标版本内部先把其他账号的对话汇总到目标账号，避免只跨版本导入时漏掉本版本的记录
+        if (-not (Invoke-Migration @('--all-to', $target, '--edition', $edition))) {
+            Write-SwitchLog '警告: 目标版本内部对话汇总失败'
         }
-        return 0
+
+        $ok = Invoke-Migration @(
+            '--cross-from', $sourceCurrent,
+            '--cross-to', $target,
+            '--from-edition', $fromEdition,
+            '--to-edition', $edition)
+        if (-not $ok) { Write-SwitchLog '警告: 对话合并失败，仅打开客户端窗口' }
+        Write-SwitchState 'migrated'
+
+        Set-SwitchTip '正在启动客户端…'
+        Set-WbActiveEdition $edition
+        Write-SwitchState 'launching'
+        $launched = Start-EditionAndWait $edition
+        Set-SwitchTip ('已切换到 ' + $targetName)
+        if (-not $launched) { Write-SwitchLog '警告: 启动客户端失败或超时' }
+        Wait-WithTip 1
+        return $(if ($launched) { 0 } else { 1 })
     }
 
     Write-SwitchState 'start'
     Set-SwitchTip ('正在切换到 ' + $targetName + '…')
-    Write-SwitchLog ('切换账号: ' + $current + ' -> ' + $target + '，' + $(if ($NoMerge) { '不合并会话' } else { '合并会话' }))
-    if (-not (Stop-WorkBuddyProcess)) {
-        Write-SwitchLog '警告: WorkBuddy 未能完全退出，对话迁移可能失败'
+    Write-SwitchLog ('切换账号: [' + (Get-WbEditionLabel $fromEdition) + '] ' +
+        $(if ($sourceCurrent) { $sourceCurrent.Substring(0, 8) } else { '无' }) + ' -> [' +
+        (Get-WbEditionLabel $edition) + '] ' + $target.Substring(0, 8) +
+        '，' + $(if ($merge) { '合并会话' } else { '不合并会话' }) +
+        $(if ($cross) { '（跨版本）' } else { '' }))
+
+    # 管理中心只保持一个客户端窗口：切换时两个版本都先关掉，只启动目标版本。
+    # 源版本也关闭，能确保会话数据落盘，跨版本导入不会撞上被占用的数据库。
+    foreach ($ed in (Get-WbEditionIds)) {
+        if (-not (Stop-EditionProcess $ed)) {
+            Write-SwitchLog ('警告: ' + (Get-WbEditionLabel $ed) + ' 未能完全退出，对话迁移可能失败')
+        }
     }
     Write-SwitchState 'closed'
 
-    # 切换前先保存当前账号的最新登录态，避免 token 刷新丢失
-    Save-CurrentSnapshot
+    Save-CurrentSnapshot $edition $current
+    if ($cross -and $sourceCurrent) { Save-CurrentSnapshot $fromEdition $sourceCurrent }
 
-    # 把当前账号的全部对话合并到目标账号（数据库已备份，见 ~/.workbuddy/migration-backups）
-    if ($current -and -not $NoMerge) {
+    if ($merge -and ($current -or $sourceCurrent)) {
         Set-SwitchTip '正在合并对话…'
-        if (-not (Invoke-Migration @('--from', $current, '--to', $target))) {
-            Write-SwitchLog '警告: 本次只切换账号，对话仍留在原账号'
+        $ok = $true
+        # 1) 先把目标版本自己的当前账号合并给目标账号，
+        #    否则跨版本导入会因为会话 id 已存在而全部跳过，目标账号一条也看不到
+        if ($current -and $current -ne $target) {
+            if (-not (Invoke-Migration @('--from', $current, '--to', $target, '--edition', $edition))) {
+                $ok = $false
+            }
         }
+        # 2) 跨版本时再把另一版本当前账号的对话导入目标账号
+        if ($cross -and $sourceCurrent -and $sourceCurrent -ne $target) {
+            if (-not (Invoke-Migration @(
+                '--cross-from', $sourceCurrent,
+                '--cross-to', $target,
+                '--from-edition', $fromEdition,
+                '--to-edition', $edition))) {
+                $ok = $false
+            }
+        }
+        if (-not $ok) { Write-SwitchLog '警告: 对话合并未全部成功，请查看上面日志' }
         [System.Windows.Forms.Application]::DoEvents()
         Write-SwitchState 'migrated'
     }
 
     Set-SwitchTip '正在切换登录态…'
-    $tmp = Join-Path $authDir ('workbuddy-desktop.info.tmp-' + [guid]::NewGuid().ToString('N'))
+    $main = Get-WbMainFile $edition
+    $tmp = Join-Path $authDir ((Split-Path -Leaf $main) + '.tmp-' + [guid]::NewGuid().ToString('N'))
     Copy-Item $known[$target] $tmp -Force
-    Move-Item $tmp $mainFile -Force
-    Remove-Item ($mainFile + '.logged-out') -Force -ErrorAction SilentlyContinue
-    # 目标账号的登录态成为最新，回写快照，避免下次用到旧 token
-    Copy-Item $mainFile $known[$target] -Force -ErrorAction SilentlyContinue
+    Move-Item $tmp $main -Force
+    Remove-Item ($main + '.logged-out') -Force -ErrorAction SilentlyContinue
+    Copy-Item $main $known[$target] -Force -ErrorAction SilentlyContinue
     Write-SwitchState 'auth'
 
-    Write-SwitchLog '登录态已切换，启动 WorkBuddy'
+    Write-SwitchLog ('登录态已切换，启动' + (Get-WbEditionLabel $edition))
     Write-SwitchState 'launching'
-    $ok = Start-WorkBuddyAndWait
+    Set-WbActiveEdition $edition
+    $ok = Start-EditionAndWait $edition
     Set-SwitchTip ('已切换到 ' + $targetName)
-    if (-not $ok) {
-        Write-SwitchLog '警告: 等待 WorkBuddy 窗口超时'
-    }
+    if (-not $ok) { Write-SwitchLog '警告: 等待客户端窗口超时' }
     Wait-WithTip 1
     return 0
 }
 
 # ————————————————————————————————————————————————
-# 动作 2：把所有账号的会话汇总到当前账号（不切换登录态）
+# 动作 2：把当前版本所有账号的会话汇总到当前账号（不切换登录态）
 # ————————————————————————————————————————————————
-function Invoke-MergeAll {
+function Invoke-MergeAll([string]$edition) {
+    $current = Get-CurrentUid $edition
     if (-not $current) {
-        Show-BusyTip '当前没有登录任何账号' 2500
+        Show-BusyTip ('当前没有登录' + (Get-WbEditionLabel $edition) + '账号') 2500
         return 1
     }
     Write-SwitchState 'start'
-    $name = Get-DisplayName $current
-    # 合并完是否重新拉起客户端：原来开着就还开，原来没开就别擅自启动
-    $wasRunning = @(Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue).Count -gt 0
-    Write-SwitchLog ('合并全部会话 -> ' + $current)
-    if (-not (Stop-WorkBuddyProcess)) { Write-SwitchLog '警告: WorkBuddy 未能完全退出' }
+    $name = Get-DisplayName $edition $current
+    $wasRunning = Test-WbEditionRunning $edition
+    Write-SwitchLog ('合并全部会话 -> [' + (Get-WbEditionLabel $edition) + '] ' + $current.Substring(0, 8))
+    if (-not (Stop-EditionProcess $edition)) { Write-SwitchLog '警告: 客户端未能完全退出' }
     Write-SwitchState 'closed'
-    Save-CurrentSnapshot
+    Save-CurrentSnapshot $edition $current
 
-    Set-SwitchTip '正在汇总所有账号的对话…'
-    $ok = Invoke-Migration @('--all-to', $current)
+    Set-SwitchTip ('正在汇总' + (Get-WbEditionLabel $edition) + '所有账号的对话…')
+    $ok = Invoke-Migration @('--all-to', $current, '--edition', $edition)
     Write-SwitchState 'migrated'
-    if ($ok) { Set-SwitchTip ('已把所有账号的对话合并到 ' + $name) } else { Set-SwitchTip '合并失败，请查看日志' }
+    if ($ok) { Set-SwitchTip ('已把' + (Get-WbEditionLabel $edition) + '所有账号的对话合并到 ' + $name) }
+    else { Set-SwitchTip '合并失败，请查看日志' }
 
     Write-SwitchState 'launching'
-    if ($wasRunning) { [void](Start-WorkBuddyAndWait) }
+    if ($wasRunning) { [void](Start-EditionAndWait $edition) }
     Wait-WithTip $(if ($ok) { 1 } else { 2 })
     return $(if ($ok) { 0 } else { 1 })
 }
 
 # ————————————————————————————————————————————————
-# 动作 3：添加账号 —— 备份并清空登录态，让客户端停在登录页，登录后自动登记
+# 动作 3：添加账号 —— 备份并清空该版本登录态，让客户端停在登录页
 # ————————————————————————————————————————————————
-function Invoke-AddAccount {
+function Invoke-AddAccount([string]$edition) {
+    $main = Get-WbMainFile $edition
+    $label = Get-WbEditionLabel $edition
     Write-SwitchState 'start'
-    Write-SwitchLog '添加账号: 备份当前登录态并进入登录页'
-    if (-not (Stop-WorkBuddyProcess)) { Write-SwitchLog '警告: WorkBuddy 未能完全退出' }
+    Write-SwitchLog ('添加账号 [' + $label + ']: 备份当前登录态并进入登录页')
+    if (-not (Stop-EditionProcess $edition)) { Write-SwitchLog '警告: 客户端未能完全退出' }
     Write-SwitchState 'closed'
-    Save-CurrentSnapshot
+    Save-CurrentSnapshot $edition (Get-CurrentUid $edition)
 
-    $backup = Join-Path $storeDir ('prelogin-' + (Get-Date).ToString('yyyyMMdd-HHmmss') + '.info')
-    if (Test-Path $mainFile) {
-        Copy-Item $mainFile $backup -Force -ErrorAction SilentlyContinue
-        Remove-Item $mainFile -Force -ErrorAction SilentlyContinue
+    $backup = Join-Path $storeDir ('prelogin-' + $edition + '-' + (Get-Date).ToString('yyyyMMdd-HHmmss') + '.info')
+    if (Test-Path $main) {
+        Copy-Item $main $backup -Force -ErrorAction SilentlyContinue
+        Remove-Item $main -Force -ErrorAction SilentlyContinue
     }
     Write-SwitchState 'auth'
 
-    Set-SwitchTip '正在打开登录页…'
-    [void](Start-WorkBuddyAndWait)
-    Close-SwitchTip   # 登录二维码不能被提示窗挡住
+    Set-SwitchTip ('正在打开' + $label + '登录页…')
+    [void](Start-EditionAndWait $edition)
+    Close-SwitchTip
 
-    Write-SwitchLog '等待用户登录新账号（最多 180 秒）'
+    Write-SwitchLog ('等待用户登录新账号（' + $label + '，最多 180 秒）')
     $deadline = (Get-Date).AddSeconds(180)
     $detected = $null
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 500
-        if (Test-Path $mainFile) {
-            $info = Get-AccountInfo $mainFile
+        if (Test-Path $main) {
+            $info = Get-AccountInfo $main
             if ($info) { $detected = $info.Uid; break }
         }
-        # 用户中途关掉客户端 → 本次添加取消
-        if (-not (Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue)) { break }
+        if (-not (Test-WbEditionRunning $edition)) { break }
     }
 
     if (-not $detected) {
-        $alive = Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue
+        $alive = Test-WbEditionRunning $edition
         if (-not $alive) {
-            # 恢复添加账号前的登录态，避免用户"突然变成未登录"
             if (Test-Path $backup) {
-                Copy-Item $backup $mainFile -Force -ErrorAction SilentlyContinue
+                Copy-Item $backup $main -Force -ErrorAction SilentlyContinue
                 Write-SwitchLog '已取消登录，恢复原登录态'
                 Show-BusyTip '已取消登录，原账号已恢复' 2500
             } else {
@@ -503,14 +578,16 @@ function Invoke-AddAccount {
         return 1
     }
 
-    $snap = Join-Path $storeDir ('account-' + $detected.Substring(0, 8) + '.info')
-    Copy-Item $mainFile $snap -Force -ErrorAction SilentlyContinue
+    $snap = Get-WbSnapshotPath $edition $detected
+    if ($snap) { Copy-Item $main $snap -Force -ErrorAction SilentlyContinue }
+    $known = Get-KnownAccounts $edition
+    Set-WbActiveEdition $edition
 
     if ($known.ContainsKey($detected)) {
         Write-SwitchLog ('登录的是已有账号: ' + $detected)
-        Show-BusyTip ('已重新登录 ' + (Get-DisplayName $detected)) 2500
+        Show-BusyTip ('已重新登录 ' + (Get-DisplayName $edition $detected)) 2500
     } else {
-        Write-SwitchLog ('新账号已登记: ' + $detected)
+        Write-SwitchLog ('新账号已登记 [' + $label + ']: ' + $detected)
         Show-BusyTip '新账号已添加，可在账号中心里改名' 3000
     }
     Write-SwitchState 'launching'
@@ -519,15 +596,10 @@ function Invoke-AddAccount {
 
 # ————————————————————————————————————————————————
 # 动作 4：批量刷新 / 签到
-#   首选「直连模式」：解出各账号登录态后直接 HTTPS 调官方接口，
-#   不切号、不重启客户端，所有账号几秒内跑完（见 wbcred.py）。
-#   客户端不可用时才回退到「切号模式」：逐个换登录态 + 重启客户端 + 走 wbipc。
+#   首选直连模式，不切号不重启；wbcheckin.py 会同时扫描国内版和国际版。
 # ————————————————————————————————————————————————
 $checkinFile = Join-Path $storeDir 'checkin.json'
 
-<#
-直连批量：一次处理本机全部账号，返回解析后的 JSON；不可用返回 $null。
-#>
 function Invoke-DirectAll([bool]$claim) {
     $py = Find-Python
     if (-not $py) { return $null }
@@ -545,18 +617,18 @@ function Invoke-DirectAll([bool]$claim) {
     } catch { return $null }
 }
 
-<#
-把直连结果写进 checkin.json（登录器读的就是这份）。
-#>
 function Save-DirectAccounts($result) {
     $cache = Read-CheckinCache
     $ok = 0
     $fail = 0
     foreach ($a in $result.accounts) {
         if (-not $a.uid) { continue }
+        $ed = if ($a.edition) { [string]$a.edition } else { 'cn' }
+        $key = Get-WbAccountKey $ed $a.uid
+        if ($ed -eq 'cn') { $cache.Remove($a.uid) }
         if ($a.ok) {
             $ok++
-            $cache[$a.uid] = [pscustomobject]@{
+            $cache[$key] = [pscustomobject]@{
                 fetched_at    = $a.fetched_at
                 plan          = $a.plan.name
                 total         = $a.plan.total_credits
@@ -570,7 +642,7 @@ function Save-DirectAccounts($result) {
             }
         } else {
             $fail++
-            $cache[$a.uid] = [pscustomobject]@{
+            $cache[$key] = [pscustomobject]@{
                 fetched_at = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
                 error      = $(if ($a.error) { $a.error } else { '读取失败' })
             }
@@ -580,9 +652,6 @@ function Save-DirectAccounts($result) {
     return @{ ok = $ok; fail = $fail }
 }
 
-<#
-批量刷新/签到的统一入口：先试直连，不行才走切号重启。
-#>
 function Invoke-CheckinAll([switch]$NoClaim) {
     $verb = if ($NoClaim) { '刷新' } else { '签到' }
     Write-SwitchLog ('开始' + $verb + '（直连模式，不切号）')
@@ -602,28 +671,11 @@ function Invoke-CheckinAll([switch]$NoClaim) {
     return (Invoke-CheckinAllBySwitch -NoClaim:$NoClaim)
 }
 
-function Set-LoginState([string]$uid) {
-    $src = $known[$uid]
-    if (-not $src -or -not (Test-Path $src)) { return $false }
-    try {
-        $tmp = Join-Path $authDir ('workbuddy-desktop.info.tmp-' + [guid]::NewGuid().ToString('N'))
-        Copy-Item $src $tmp -Force -ErrorAction Stop
-        Move-Item $tmp $mainFile -Force -ErrorAction Stop
-        Remove-Item ($mainFile + '.logged-out') -Force -ErrorAction SilentlyContinue
-        $snap = Join-Path $storeDir ('account-' + $uid.Substring(0, 8) + '.info')
-        Copy-Item $mainFile $snap -Force -ErrorAction SilentlyContinue
-        return $true
-    } catch {
-        Write-SwitchLog ('错误: 写入登录态失败 ' + $_.Exception.Message)
-        return $false
-    }
-}
-
 function Read-CheckinCache {
     $map = @{}
     if (-not (Test-Path $checkinFile)) { return $map }
     try {
-        $j = Get-Content $checkinFile -Raw -ErrorAction Stop | ConvertFrom-Json
+        $j = Get-Content $checkinFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
         foreach ($p in $j.PSObject.Properties) { $map[$p.Name] = $p.Value }
     } catch { }
     return $map
@@ -635,14 +687,34 @@ function Save-CheckinCache($map) {
     } catch { }
 }
 
-function Invoke-CheckinOnce([string]$python, [string]$script, [string]$uid, [int]$timeoutSec = 90, [switch]$NoClaim) {
+function Set-LoginState([string]$edition, [string]$uid) {
+    $known = $knownByEdition[$edition]
+    if (-not $known -or -not $known.ContainsKey($uid)) { return $false }
+    $src = $known[$uid]
+    if (-not $src -or -not (Test-Path $src)) { return $false }
+    $main = Get-WbMainFile $edition
+    try {
+        $tmp = Join-Path $authDir ((Split-Path -Leaf $main) + '.tmp-' + [guid]::NewGuid().ToString('N'))
+        Copy-Item $src $tmp -Force -ErrorAction Stop
+        Move-Item $tmp $main -Force -ErrorAction Stop
+        Remove-Item ($main + '.logged-out') -Force -ErrorAction SilentlyContinue
+        $snap = Get-WbSnapshotPath $edition $uid
+        if ($snap) { Copy-Item $main $snap -Force -ErrorAction SilentlyContinue }
+        return $true
+    } catch {
+        Write-SwitchLog ('错误: 写入登录态失败 ' + $_.Exception.Message)
+        return $false
+    }
+}
+
+function Invoke-CheckinOnce([string]$python, [string]$script, [string]$edition,
+    [string]$uid, [int]$timeoutSec = 90, [switch]$NoClaim) {
     $env:PYTHONIOENCODING = 'utf-8'
     $deadline = (Get-Date).AddSeconds($timeoutSec)
     $ready = $false
-    # 等客户端把 wbipc 通道和登录态准备好（只读探测，不动数据）
     while ((Get-Date) -lt $deadline) {
         try {
-            $txt = (Invoke-Hidden $python @($script, '--status', '--json')).Output.Trim()
+            $txt = (Invoke-Hidden $python @($script, '--edition', $edition, '--status', '--json')).Output.Trim()
             if ($txt) {
                 $j = $txt | ConvertFrom-Json
                 if ($j.ok) { $ready = $true; break }
@@ -653,11 +725,11 @@ function Invoke-CheckinOnce([string]$python, [string]$script, [string]$uid, [int
     }
     if (-not $ready) { return $null }
 
-    # 领之前再确认一次登录的是目标账号，避免把积分记到别人头上
+    $main = Get-WbMainFile $edition
     if ($uid) {
         $live = $null
-        if (Test-Path $mainFile) {
-            $info = Get-AccountInfo $mainFile
+        if (Test-Path $main) {
+            $info = Get-AccountInfo $main
             if ($info) { $live = $info.Uid }
         }
         if ($live -and $live -ne $uid) {
@@ -666,10 +738,9 @@ function Invoke-CheckinOnce([string]$python, [string]$script, [string]$uid, [int
         }
     }
 
-    # 只读模式：拿到积分/到期就返回，不调用领取接口
     if ($NoClaim) {
         try {
-            $txt = (Invoke-Hidden $python @($script, '--status', '--json')).Output.Trim()
+            $txt = (Invoke-Hidden $python @($script, '--edition', $edition, '--status', '--json')).Output.Trim()
             if ($txt) {
                 $j = $txt | ConvertFrom-Json
                 if ($j.ok) { return $j }
@@ -680,7 +751,7 @@ function Invoke-CheckinOnce([string]$python, [string]$script, [string]$uid, [int
 
     for ($i = 0; $i -lt 3; $i++) {
         try {
-            $txt = (Invoke-Hidden $python @($script, '--claim', '--json')).Output.Trim()
+            $txt = (Invoke-Hidden $python @($script, '--edition', $edition, '--claim', '--json')).Output.Trim()
             if ($txt) {
                 $j = $txt | ConvertFrom-Json
                 if ($j.ok) { return $j }
@@ -692,10 +763,6 @@ function Invoke-CheckinOnce([string]$python, [string]$script, [string]$uid, [int
     return $null
 }
 
-<#
-回退路径（直连不可用时）：逐个账号切登录态、重启客户端，再经 wbipc 取数。
-代价是每个账号 20~40 秒，且会中断正在进行的对话。
-#>
 function Invoke-CheckinAllBySwitch([switch]$NoClaim) {
     $verb = if ($NoClaim) { '刷新' } else { '签到' }
     $py = Find-Python
@@ -703,43 +770,50 @@ function Invoke-CheckinAllBySwitch([switch]$NoClaim) {
     $checkinPy = Join-Path $PSScriptRoot 'wbcheckin.py'
     if (-not (Test-Path $checkinPy)) { Show-BusyTip '找不到 wbcheckin.py' 3000; return 1 }
 
-    $uids = @($known.Keys | Sort-Object)
-    if ($uids.Count -eq 0) { Show-BusyTip '没有可处理的账号' 2500; return 1 }
+    $items = @()
+    foreach ($ed in (Get-WbEditionIds)) {
+        foreach ($uid in @($knownByEdition[$ed].Keys | Sort-Object)) {
+            $items += [pscustomobject]@{ Edition = $ed; Uid = $uid }
+        }
+    }
+    if ($items.Count -eq 0) { Show-BusyTip '没有可处理的账号' 2500; return 1 }
 
     $cache = Read-CheckinCache
-    $orig = $current
+    $orig = @{}
+    foreach ($ed in (Get-WbEditionIds)) { $orig[$ed] = Get-CurrentUid $ed }
     $okCount = 0
     $failCount = 0
     $n = 0
-    Write-SwitchLog ('开始逐个' + $verb + '，共 ' + $uids.Count + ' 个账号')
+    Write-SwitchLog ('开始逐个' + $verb + '，共 ' + $items.Count + ' 个账号')
 
-    foreach ($uid in $uids) {
+    foreach ($it in $items) {
         $n++
-        $name = Get-DisplayName $uid
-        Set-SwitchTip ('正在' + $verb + ' ' + $n + '/' + $uids.Count + '：' + $name)
+        $ed = $it.Edition
+        $uid = $it.Uid
+        $name = Get-DisplayName $ed $uid
+        Set-SwitchTip ('正在' + $verb + ' ' + $n + '/' + $items.Count + '：' + $name)
 
-        if ($uid -ne $current) {
-            if (-not (Stop-WorkBuddyProcess)) { Write-SwitchLog '警告: WorkBuddy 未能完全退出' }
-            Save-CurrentSnapshot
-            if (-not (Set-LoginState $uid)) { $failCount++; continue }
-            $script:current = $uid
-            Write-SwitchLog ($verb + ': 切换到 ' + $name)
-            [void](Start-WorkBuddyAndWait)
-        } elseif (-not (Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue)) {
-            [void](Start-WorkBuddyAndWait)
+        if ($uid -ne (Get-CurrentUid $ed)) {
+            if (-not (Stop-EditionProcess $ed)) { Write-SwitchLog '警告: 客户端未能完全退出' }
+            Save-CurrentSnapshot $ed (Get-CurrentUid $ed)
+            if (-not (Set-LoginState $ed $uid)) { $failCount++; continue }
+            Write-SwitchLog ($verb + ': [' + (Get-WbEditionLabel $ed) + '] 切换到 ' + $name)
+            [void](Start-EditionAndWait $ed)
+        } elseif (-not (Test-WbEditionRunning $ed)) {
+            [void](Start-EditionAndWait $ed)
         }
 
-        $j = Invoke-CheckinOnce $py $checkinPy $uid -NoClaim:$NoClaim
+        $j = Invoke-CheckinOnce $py $checkinPy $ed $uid -NoClaim:$NoClaim
+        $main = Get-WbMainFile $ed
         if ($j) {
-            # 客户端偶尔会在启动时自动恢复上一个账号，核对一下再记账
             $live = $null
-            if (Test-Path $mainFile) {
-                $info = Get-AccountInfo $mainFile
+            if (Test-Path $main) {
+                $info = Get-AccountInfo $main
                 if ($info) { $live = $info.Uid }
             }
             if ($live -and $live -ne $uid) {
                 $failCount++
-                $cache[$uid] = [pscustomobject]@{
+                $cache[(Get-WbAccountKey $ed $uid)] = [pscustomobject]@{
                     fetched_at = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
                     error      = '客户端登录的是另一个账号，本次结果已丢弃'
                 }
@@ -748,7 +822,7 @@ function Invoke-CheckinAllBySwitch([switch]$NoClaim) {
                 continue
             }
             $okCount++
-            $cache[$uid] = [pscustomobject]@{
+            $cache[(Get-WbAccountKey $ed $uid)] = [pscustomobject]@{
                 fetched_at    = $j.fetched_at
                 plan          = $j.plan.name
                 total         = $j.plan.total_credits
@@ -764,7 +838,7 @@ function Invoke-CheckinAllBySwitch([switch]$NoClaim) {
                 '，最近到期 ' + $j.expiry.earliest)
         } else {
             $failCount++
-            $cache[$uid] = [pscustomobject]@{
+            $cache[(Get-WbAccountKey $ed $uid)] = [pscustomobject]@{
                 fetched_at = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
                 error      = '取不到登录态（客户端没起来或已退出登录）'
             }
@@ -773,13 +847,16 @@ function Invoke-CheckinAllBySwitch([switch]$NoClaim) {
         Save-CheckinCache $cache
     }
 
-    # 回到原来的账号，别把用户留在最后一个账号上
-    if ($orig -and $orig -ne $script:current) {
-        Set-SwitchTip '正在切回原账号…'
-        [void](Stop-WorkBuddyProcess)
-        Save-CurrentSnapshot
-        if (Set-LoginState $orig) { $script:current = $orig }
-        [void](Start-WorkBuddyAndWait)
+    # 每个版本都回到原来的账号，别把用户留在最后一个账号上
+    foreach ($ed in (Get-WbEditionIds)) {
+        $o = $orig[$ed]
+        if ($o -and $o -ne (Get-CurrentUid $ed)) {
+            Set-SwitchTip ('正在切回' + (Get-WbEditionLabel $ed) + '原账号…')
+            [void](Stop-EditionProcess $ed)
+            Save-CurrentSnapshot $ed (Get-CurrentUid $ed)
+            if (Set-LoginState $ed $o) { }
+            [void](Start-EditionAndWait $ed)
+        }
     }
 
     $msg = $verb + '完成：成功 ' + $okCount
@@ -787,6 +864,61 @@ function Invoke-CheckinAllBySwitch([switch]$NoClaim) {
     Write-SwitchLog $msg
     Show-BusyTip $msg 3000
     return $(if ($failCount -eq 0) { 0 } else { 1 })
+}
+
+# ————————————————————————————————————————————————
+# 初始化账号表 / 版本判断
+# ————————————————————————————————————————————————
+$knownByEdition = @{}
+foreach ($ed in (Get-WbEditionIds)) { $knownByEdition[$ed] = Get-KnownAccounts $ed }
+$script:labels = Get-AccountLabels
+
+# 编号按 (版本, uid) 升序，保证两版互不干扰
+$script:order = @{}
+$i = 0
+foreach ($ed in (Get-WbEditionIds)) {
+    foreach ($uid in ($knownByEdition[$ed].Keys | Sort-Object)) {
+        $i++
+        $script:order[(Get-WbAccountKey $ed $uid)] = $i
+    }
+}
+
+$targetEdition = $Edition
+if (-not $targetEdition) {
+    if ($Account) {
+        $hits = @()
+        foreach ($ed in (Get-WbEditionIds)) {
+            if ($knownByEdition[$ed].Keys | Where-Object { $_ -like "$Account*" }) { $hits += $ed }
+        }
+        if ($hits.Count -eq 1) { $targetEdition = $hits[0] }
+        elseif ($hits.Count -gt 1) {
+            '账号前缀在两个版本都存在，请加 -Edition cn|ai'
+            return
+        }
+    }
+    if (-not $targetEdition) { $targetEdition = Get-WbActiveEdition }
+}
+if (-not (Get-WbEdition $targetEdition)) { $targetEdition = 'cn' }
+
+if (-not $FromEdition) { $FromEdition = Get-WbActiveEdition }
+if (-not (Get-WbEdition $FromEdition)) { $FromEdition = $targetEdition }
+
+$known = $knownByEdition[$targetEdition]
+$current = Get-CurrentUid $targetEdition
+
+if ($List -or (-not $Account -and -not $MergeAll -and -not $AddAccount -and -not $CheckinAll -and -not $RefreshAll)) {
+    foreach ($ed in (Get-WbEditionIds)) {
+        $cur = Get-CurrentUid $ed
+        ('【' + (Get-WbEditionLabel $ed) + '】当前账号: ' + $(if ($cur) { $cur } else { '未登录' }))
+        foreach ($uid in ($knownByEdition[$ed].Keys | Sort-Object)) {
+            $stamp = (Get-Item $knownByEdition[$ed][$uid]).LastWriteTime.ToString('yyyy-MM-dd HH:mm')
+            $mark = if ($uid -eq $cur) { ' *当前*' } else { '' }
+            $k = Get-WbAccountKey $ed $uid
+            ('[{0}] {1}  {2}  (缓存更新: {3}){4}' -f $script:order[$k], $uid, (Get-DisplayName $ed $uid), $stamp, $mark)
+        }
+    }
+    if (-not $List) { '用法: switch-workbuddy.ps1 -Edition cn|ai -Account <uid前缀> [-NoMerge] | -MergeAll | -AddAccount' }
+    return
 }
 
 # ——防重复点击：同一时间只允许一个流程；旧流程卡住超过 60 秒则强制结束——
@@ -836,15 +968,15 @@ try {
     }
 
     if ($AddAccount) {
-        $exitCode = Invoke-AddAccount
+        $exitCode = Invoke-AddAccount $targetEdition
     } elseif ($CheckinAll) {
         $exitCode = Invoke-CheckinAll
     } elseif ($RefreshAll) {
         $exitCode = Invoke-CheckinAll -NoClaim
     } elseif ($MergeAll) {
-        $exitCode = Invoke-MergeAll
+        $exitCode = Invoke-MergeAll $targetEdition
     } else {
-        $exitCode = Invoke-Switch $Account
+        $exitCode = Invoke-Switch $targetEdition $Account $FromEdition
     }
 } catch {
     # 隐藏窗口运行，异常必须落到日志，否则用户只看到「没反应」

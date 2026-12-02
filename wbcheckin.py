@@ -27,12 +27,15 @@ import json
 import os
 import struct
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
-ENDPOINT_FILE = os.path.join(os.path.expanduser("~"), ".workbuddy", "wbipc", "endpoint.json")
-SESSION_FILE = os.path.expandvars(
-    r"%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info")
-SNAPSHOT_DIR = os.path.expandvars(r"%LOCALAPPDATA%\WorkBuddySwitch")
+import wb_editions
+
+
+def endpoint_file(edition="cn"):
+    d = wb_editions.data_dir(edition)
+    return os.path.join(d, "wbipc", "endpoint.json") if d else None
 
 # 客户端内置的积分包代码白名单（app.asar 中 ve 常量），用于查免费包明细
 PACKAGE_CODES = [
@@ -56,10 +59,13 @@ def b64u(raw):
 class Host:
     """与客户端的 wbipc broker 握手，并借它发 HTTP 请求。"""
 
-    def __init__(self):
-        if not os.path.exists(ENDPOINT_FILE):
-            raise WbipcError("客户端未运行（找不到 wbipc/endpoint.json）")
-        with open(ENDPOINT_FILE, encoding="utf-8") as f:
+    def __init__(self, edition="cn"):
+        self.edition = edition
+        ep_file = endpoint_file(edition)
+        if not ep_file or not os.path.exists(ep_file):
+            raise WbipcError("%s客户端未运行（找不到 wbipc/endpoint.json）" %
+                             wb_editions.label(edition))
+        with open(ep_file, encoding="utf-8") as f:
             ep = json.load(f)
         self.endpoint = ep["endpoint"]
         self.ticket = ep["ticket"].encode()
@@ -312,33 +318,32 @@ def load_cred():
     return wbcred
 
 
-def local_sessions(explicit=None):
-    """读本机所有登录态（当前 + 登录器快照），按 uid 去重取最新。"""
+def local_sessions(explicit=None, edition=None):
+    """读本机所有登录态（两个版本的当前 + 登录器快照），按 (版本, uid) 去重取最新。"""
     wbcred = load_cred()
     if explicit:
         paths = [explicit]
     else:
-        paths = []
-        if os.path.isfile(SESSION_FILE):
-            paths.append(SESSION_FILE)
-        if os.path.isdir(SNAPSHOT_DIR):
-            paths += sorted(os.path.join(SNAPSHOT_DIR, f) for f in os.listdir(SNAPSHOT_DIR)
-                            if f.startswith("account-") and f.endswith(".info"))
+        paths = [p for ed, p in wb_editions.iter_auth_files()
+                 if edition is None or ed == edition]
     best = {}
-    for s in wbcred.read_sessions(paths):
+    for s in wbcred.read_sessions(paths, edition=edition):
+        ed = s.get("edition") or "cn"
         uid = s.get("uid") or s.get("path")
-        cur = best.get(uid)
+        key = (ed, uid)
+        cur = best.get(key)
         if cur is None or (s.get("expires_at") or 0) > (cur.get("expires_at") or 0):
-            best[uid] = s
+            best[key] = s
     return wbcred, list(best.values())
 
 
 def build_host(args):
     """优先直连（不需要客户端在跑），失败再回退到宿主 IPC。"""
+    edition = args.edition or (wb_editions.infer_edition(args.auth) if args.auth else None)
     if args.ipc:
-        return Host()
+        return Host(edition or "cn")
     try:
-        wbcred, sessions = local_sessions(args.auth)
+        wbcred, sessions = local_sessions(args.auth, edition)
     except Exception as e:
         if args.direct or args.auth:
             raise
@@ -347,7 +352,7 @@ def build_host(args):
         return wbcred.DirectHost(sessions[0])
     if args.direct or args.auth:
         raise RuntimeError("没有可用的登录态文件，请确认客户端登录过")
-    return Host()
+    return Host(edition or "cn")
 
 
 def print_result(result, claim_wanted):
@@ -381,27 +386,34 @@ def print_result(result, claim_wanted):
         print("最近到期  : 无可用的积分包")
 
 
-def run_all(args):
-    """一次处理本机所有账号，不切号、不重启客户端。"""
+def _collect_one(session, claim, wbcred):
+    uid = session.get("uid") or ""
+    edition = session.get("edition") or "cn"
+    entry = {"uid": uid, "edition": edition, "ok": False}
     try:
-        wbcred, sessions = local_sessions(args.auth)
+        host = wbcred.DirectHost(session)
+        result = collect(host, with_claim=claim, uid=uid)
+        entry.update(result)
+        entry["edition"] = edition
+        entry["ok"] = True
+    except Exception as e:
+        entry["error"] = str(e)
+    return entry
+
+
+def run_all(args):
+    """一次处理本机所有账号（默认两个版本都处理），不切号、不重启客户端。"""
+    try:
+        wbcred, sessions = local_sessions(args.auth, args.edition)
     except Exception as e:
         return {"ok": False, "error": str(e), "accounts": []}
     if not sessions:
         return {"ok": False, "error": "没有可用的登录态文件", "accounts": []}
 
-    accounts = []
-    for s in sessions:
-        uid = s.get("uid") or ""
-        entry = {"uid": uid, "ok": False}
-        try:
-            host = wbcred.DirectHost(s)
-            result = collect(host, with_claim=args.claim, uid=uid)
-            entry.update(result)
-            entry["ok"] = True
-        except Exception as e:
-            entry["error"] = str(e)
-        accounts.append(entry)
+    # 各账号互相独立，并行请求能把「刷新」从每个账号各等一次网络降到只等最慢的那个
+    workers = max(1, min(4, len(sessions)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        accounts = list(pool.map(lambda s: _collect_one(s, args.claim, wbcred), sessions))
     return {"ok": any(a["ok"] for a in accounts), "accounts": accounts}
 
 
@@ -412,6 +424,8 @@ def main():
     ap.add_argument("--json", action="store_true", help="以 JSON 输出")
     ap.add_argument("--all", action="store_true", help="处理本机所有账号（不切号）")
     ap.add_argument("--auth", metavar="PATH", help="指定登录态文件")
+    ap.add_argument("--edition", choices=wb_editions.ids(), default=None,
+                    help="只处理指定版本（不传则两个版本都处理）")
     ap.add_argument("--direct", action="store_true", help="强制直连，不回退到 IPC")
     ap.add_argument("--ipc", action="store_true", help="强制走宿主 IPC")
     args = ap.parse_args()
@@ -424,14 +438,15 @@ def main():
             print(json.dumps(result, ensure_ascii=True))
         else:
             for a in result["accounts"]:
+                tag = wb_editions.label(a.get("edition")) + " " + a.get("uid", "?")[:8]
                 if a.get("ok"):
                     e = a["expiry"]
                     print("%s  剩余 %.0f 分 · 最近到期 %s（%s 天）· %s" % (
-                        a["uid"][:8], a["plan"]["total_credits"],
+                        tag, a["plan"]["total_credits"],
                         e["earliest"] or "无", e["days_left"] if e["days_left"] is not None else "-",
                         "今天已签" if a["activity"]["checked_today"] else "今天未签"))
                 else:
-                    print("%s  失败: %s" % (a.get("uid", "?")[:8], a.get("error")))
+                    print("%s  失败: %s" % (tag, a.get("error")))
             if result.get("error"):
                 print("[失败] %s" % result["error"])
         return 0 if result.get("ok") else 2

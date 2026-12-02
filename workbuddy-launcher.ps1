@@ -86,15 +86,16 @@ function Invoke-Hidden([string]$exe, [string[]]$arguments) {
 }
 
 $script:root      = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $script:root 'workbuddy-editions.ps1')
 $switchScript     = Join-Path $script:root 'switch-workbuddy.ps1'
 $pyScript         = Join-Path $script:root 'migrate-sessions.py'
-$authDir          = Join-Path $env:LOCALAPPDATA 'CodeBuddyExtension\Data\Public\auth'
-$mainFile         = Join-Path $authDir 'workbuddy-desktop.info'
+$authDir          = Get-WbAuthDir
 $storeDir         = Join-Path $env:LOCALAPPDATA 'WorkBuddySwitch'
 $configFile       = Join-Path $storeDir 'accounts.json'
 $logFile          = Join-Path $storeDir 'switch.log'
 $selfTestLog      = Join-Path $storeDir 'launcher-selftest.log'
 $psExe            = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$script:activeEdition = Get-WbActiveEdition
 
 New-Item -ItemType Directory -Path $storeDir -Force | Out-Null
 
@@ -121,7 +122,7 @@ $script:cfg = @{ mergeOnSwitch = $true; accounts = @{} }
 function Load-Config {
     if (-not (Test-Path $configFile)) { return }
     try {
-        $j = Get-Content $configFile -Raw -ErrorAction Stop | ConvertFrom-Json
+        $j = Get-Content $configFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
         if ($null -ne $j.mergeOnSwitch) { $script:cfg.mergeOnSwitch = [bool]$j.mergeOnSwitch }
         if ($j.accounts) {
             foreach ($p in $j.accounts.PSObject.Properties) {
@@ -139,11 +140,25 @@ function Save-Config {
     } catch { }
 }
 
-function Get-Label([string]$uid) { if ($script:cfg.accounts.ContainsKey($uid)) { return $script:cfg.accounts[$uid].label } return $null }
+function Get-Label([string]$key) {
+    if ($script:cfg.accounts.ContainsKey($key)) { return $script:cfg.accounts[$key].label }
+    # 兼容旧版只有 uid 的配置，默认国内版
+    $parts = Split-WbAccountKey $key
+    if ($parts -and $parts.Edition -eq 'cn' -and $script:cfg.accounts.ContainsKey($parts.Uid)) {
+        return $script:cfg.accounts[$parts.Uid].label
+    }
+    return $null
+}
 
-function Set-Label([string]$uid, [string]$label) {
-    if ([string]::IsNullOrWhiteSpace($label)) { $script:cfg.accounts.Remove($uid) }
-    else { $script:cfg.accounts[$uid] = @{ label = $label.Trim() } }
+function Set-Label([string]$key, [string]$label) {
+    if ([string]::IsNullOrWhiteSpace($label)) { $script:cfg.accounts.Remove($key) }
+    else { $script:cfg.accounts[$key] = @{ label = $label.Trim() } }
+
+    # 国内版第一次改名时顺手清掉旧的无版本键，避免两份配置并存
+    $parts = Split-WbAccountKey $key
+    if ($parts -and $parts.Edition -eq 'cn' -and $script:cfg.accounts.ContainsKey($parts.Uid)) {
+        $script:cfg.accounts.Remove($parts.Uid)
+    }
     Save-Config
 }
 
@@ -161,8 +176,12 @@ function Load-Checkin {
     } catch { }
 }
 
-function Get-Checkin([string]$uid) {
-    if ($script:checkin.ContainsKey($uid)) { return $script:checkin[$uid] }
+function Get-Checkin([string]$key) {
+    if ($script:checkin.ContainsKey($key)) { return $script:checkin[$key] }
+    $parts = Split-WbAccountKey $key
+    if ($parts -and $parts.Edition -eq 'cn' -and $script:checkin.ContainsKey($parts.Uid)) {
+        return $script:checkin[$parts.Uid]
+    }
     return $null
 }
 
@@ -191,8 +210,11 @@ function Update-AllCheckin {
         if (-not $j -or -not $j.accounts) { return }
         foreach ($a in $j.accounts) {
             if (-not $a.uid) { continue }
+            $ed = if ($a.edition) { [string]$a.edition } else { 'cn' }
+            $key = Get-WbAccountKey $ed $a.uid
+            if ($ed -eq 'cn') { $script:checkin.Remove($a.uid) }
             if ($a.ok) {
-                $script:checkin[$a.uid] = [pscustomobject]@{
+                $script:checkin[$key] = [pscustomobject]@{
                     fetched_at    = $a.fetched_at
                     plan          = $a.plan.name
                     total         = $a.plan.total_credits
@@ -205,7 +227,7 @@ function Update-AllCheckin {
                     error         = $null
                 }
             } else {
-                $script:checkin[$a.uid] = [pscustomobject]@{
+                $script:checkin[$key] = [pscustomobject]@{
                     fetched_at = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
                     error      = $(if ($a.error) { $a.error } else { '读取失败' })
                 }
@@ -227,60 +249,73 @@ function Read-Info($path) {
 这样即使你是在客户端里手动换的账号（不是用「添加账号」），下次打开账号中心它也会自动出现在列表里。
 只在主文件比已有快照更新时才写，且先校验 JSON 能解析，避免抓到写了一半的文件。
 #>
-function Sync-CurrentSnapshot {
-    if (-not (Test-Path $mainFile)) { return }
-    $obj = Read-Info $mainFile
+<#
+把每个版本「当前正在登录的账号」的登录态落一份快照。
+两个版本各自独立，快照前缀分开，避免串号。
+#>
+function Sync-CurrentSnapshot([string]$edition) {
+    $main = Get-WbMainFile $edition
+    if (-not $main -or -not (Test-Path $main)) { return }
+    $obj = Read-Info $main
     if (-not $obj -or -not $obj.account -or -not $obj.account.uid) { return }
     $uid = [string]$obj.account.uid
     if ($uid.Length -lt 8) { return }
-    $snap = Join-Path $storeDir ('account-' + $uid.Substring(0, 8) + '.info')
+    $snap = Get-WbSnapshotPath $edition $uid
+    if (-not $snap) { return }
     if (Test-Path $snap) {
-        if ((Get-Item $snap).LastWriteTime -ge (Get-Item $mainFile).LastWriteTime) { return }
+        if ((Get-Item $snap).LastWriteTime -ge (Get-Item $main).LastWriteTime) { return }
     }
-    try { Copy-Item $mainFile $snap -Force -ErrorAction Stop } catch { }
+    try { Copy-Item $main $snap -Force -ErrorAction Stop } catch { }
 }
 
 function Get-AccountList {
-    Sync-CurrentSnapshot
-    $known = @{}
-    $candidates = @()
-    if (Test-Path $mainFile) { $candidates += $mainFile }
-    $candidates += Get-ChildItem $authDir -Filter 'workbuddy-desktop.*.info' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notlike '*tmp*' } | ForEach-Object { $_.FullName }
-    $candidates += Get-ChildItem $storeDir -Filter 'account-*.info' -ErrorAction SilentlyContinue |
-        ForEach-Object { $_.FullName }
-
-    foreach ($p in $candidates) {
-        $obj = Read-Info $p
-        if (-not $obj -or -not $obj.account -or -not $obj.account.uid) { continue }
-        $uid = [string]$obj.account.uid
-        if (-not $known.ContainsKey($uid) -or (Get-Item $p).LastWriteTime -gt (Get-Item $known[$uid]).LastWriteTime) {
-            $known[$uid] = $p
-        }
-    }
-
-    $current = $null
-    if (Test-Path $mainFile) {
-        $m = Read-Info $mainFile
-        if ($m -and $m.account) { $current = [string]$m.account.uid }
-    }
-
     $list = @()
     $i = 0
-    foreach ($uid in ($known.Keys | Sort-Object)) {
-        $i++
-        $obj = Read-Info $known[$uid]
-        $expires = $null
-        if ($obj.auth -and $obj.auth.expiresAt) { $expires = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$obj.auth.expiresAt).LocalDateTime }
-        $list += [pscustomobject]@{
-            Uid      = $uid
-            Index    = $i
-            Uin      = if ($obj.account.uin) { [string]$obj.account.uin } else { '' }
-            Expires  = $expires
-            Cached   = (Get-Item $known[$uid]).LastWriteTime
-            Path     = $known[$uid]
-            IsCurrent = ($uid -eq $current)
-            Label    = Get-Label $uid
+    foreach ($edition in (Get-WbEditionIds)) {
+        Sync-CurrentSnapshot $edition
+        $known = @{}
+        $candidates = @()
+        $main = Get-WbMainFile $edition
+        if ($main -and (Test-Path $main)) { $candidates += $main }
+        $pattern = Get-WbSnapshotPattern $edition
+        $candidates += Get-ChildItem $storeDir -Filter $pattern -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.FullName }
+
+        foreach ($p in $candidates) {
+            $obj = Read-Info $p
+            if (-not $obj -or -not $obj.account -or -not $obj.account.uid) { continue }
+            $uid = [string]$obj.account.uid
+            if (-not $known.ContainsKey($uid) -or (Get-Item $p).LastWriteTime -gt (Get-Item $known[$uid]).LastWriteTime) {
+                $known[$uid] = $p
+            }
+        }
+
+        $current = $null
+        if ($main -and (Test-Path $main)) {
+            $m = Read-Info $main
+            if ($m -and $m.account) { $current = [string]$m.account.uid }
+        }
+
+        foreach ($uid in ($known.Keys | Sort-Object)) {
+            $i++
+            $obj = Read-Info $known[$uid]
+            $expires = $null
+            if ($obj.auth -and $obj.auth.expiresAt) { $expires = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$obj.auth.expiresAt).LocalDateTime }
+            $key = Get-WbAccountKey $edition $uid
+            $list += [pscustomobject]@{
+                Uid           = $uid
+                Edition       = $edition
+                EditionLabel  = Get-WbEditionLabel $edition
+                Key           = $key
+                Index         = $i
+                Uin           = if ($obj.account.uin) { [string]$obj.account.uin } else { '' }
+                Expires       = $expires
+                Cached        = (Get-Item $known[$uid]).LastWriteTime
+                Path          = $known[$uid]
+                IsCurrent     = ($uid -eq $current)
+                IsActive      = ($edition -eq $script:activeEdition)
+                Label         = Get-Label $key
+            }
         }
     }
     return ,$list
@@ -296,12 +331,14 @@ function Get-SessionStats {
     if (-not (Test-Path $pyScript)) { return $map }
     try {
         $env:PYTHONIOENCODING = 'utf-8'
-        $raw = (Invoke-Hidden $py @($pyScript, '--stats')).Output
-        if (-not $raw.Trim()) { return $map }
-        $j = $raw | ConvertFrom-Json
-        if ($j.accounts) {
-            foreach ($p in $j.accounts.PSObject.Properties) {
-                $map[$p.Name] = [int]$p.Value.sessions
+        foreach ($edition in (Get-WbEditionIds)) {
+            $raw = (Invoke-Hidden $py @($pyScript, '--stats', '--edition', $edition)).Output
+            if (-not $raw.Trim()) { continue }
+            $j = $raw | ConvertFrom-Json
+            if ($j.accounts) {
+                foreach ($p in $j.accounts.PSObject.Properties) {
+                    $map[(Get-WbAccountKey $edition $p.Name)] = [int]$p.Value.sessions
+                }
             }
         }
     } catch { }
@@ -310,7 +347,7 @@ function Get-SessionStats {
 
 function Get-DisplayName($acc) {
     if ($acc.Label) { return $acc.Label }
-    return ('账号' + $acc.Index)
+    return ('{0}账号{1}' -f $acc.EditionLabel, $acc.Index)
 }
 
 function Format-Ago($dt) {
@@ -540,7 +577,7 @@ $banner.Controls.Add($btnOpen)
 $btnOpen.Add_Click({
     if ($script:busy) { return }
     # 先看是不是已经在跑：在跑就把窗口叫到前面，没跑才启动
-    $state = Activate-ClientWindow
+    $state = Activate-ClientWindow $script:activeEdition
     switch ($state) {
         'activated' {
             Set-Status 'WorkBuddy 已切到最前' $cGreen
@@ -563,9 +600,9 @@ $btnOpen.Add_Click({
             return
         }
     }
-    $cur = $script:accounts | Where-Object { $_.IsCurrent } | Select-Object -First 1
+    $cur = $script:accounts | Where-Object { $_.IsCurrent -and $_.Edition -eq $script:activeEdition } | Select-Object -First 1
     if (-not $cur) { Set-Status '当前没有登录账号，无法启动客户端' $cDanger; return }
-    Start-Action '正在用当前账号打开 WorkBuddy…' @('-Account', $cur.Uid.Substring(0, 8))
+    Start-Action '正在用当前账号打开客户端…' @('-Edition', $cur.Edition, '-FromEdition', $cur.Edition, '-Account', $cur.Uid.Substring(0, 8))
 })
 
 $status = New-Object System.Windows.Forms.Label
@@ -581,6 +618,8 @@ $script:busy = $false
 $script:proc = $null
 $script:accounts = @()
 $script:stats = @{}
+$script:checkinTimer = $null
+$script:checkinPending = $false
 
 function Set-Status([string]$text, [System.Drawing.Color]$color) {
     $status.Text = $text
@@ -598,33 +637,13 @@ function Set-Busy([bool]$busy) {
     if ($btnOpen.Visible) { $btnOpen.Enabled = -not $busy }
 }
 
-# ——找 WorkBuddy.exe：换机器时安装路径可能不同——
-function Resolve-ClientExe {
-    $candidates = @(
-        'C:\Program Files\WorkBuddy\WorkBuddy.exe',
-        'C:\Program Files (x86)\WorkBuddy\WorkBuddy.exe',
-        (Join-Path $env:LOCALAPPDATA 'Programs\WorkBuddy\WorkBuddy.exe')
-    )
-    try {
-        $p = Get-Process -Name 'WorkBuddy' -ErrorAction Stop | Where-Object { $_.Path } | Select-Object -First 1
-        if ($p) { $candidates = @($p.Path) + $candidates }
-    } catch { }
-    foreach ($root in @(
-        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WorkBuddy.exe',
-        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WorkBuddy.exe')) {
-        try {
-            if (Test-Path $root) {
-                $v = (Get-ItemProperty -Path $root -ErrorAction Stop).'(default)'
-                if ($v) { $candidates += $v.Trim('"') }
-            }
-        } catch { }
-    }
-    foreach ($c in $candidates) { if ($c -and (Test-Path $c)) { return $c } }
-    return $null
+# ——找对应版本的客户端 exe：国内版和国际版分开探测——
+function Resolve-ClientExe([string]$edition) {
+    return (Get-WbEditionExe $edition)
 }
 
-function Test-ClientRunning {
-    return (@(Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue).Count -gt 0)
+function Test-ClientRunning([string]$edition) {
+    return (Test-WbEditionRunning $edition)
 }
 
 <#
@@ -706,8 +725,8 @@ function Add-LauncherLog([string]$text) {
 MainWindowHandle 只认「可见且有标题」的窗口，托盘后它会变成 0，
 所以只靠 Get-Process 永远找不回来，必须用 EnumWindows 枚举。
 #>
-function Get-ClientWindows {
-    $procs = @(Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue)
+function Get-ClientWindows([string]$edition) {
+    $procs = @(Get-WbEditionProcesses $edition)
     if ($procs.Count -eq 0) { return @() }
     Initialize-WindowApi
     $out = @()
@@ -746,12 +765,12 @@ function Get-ClientWindows {
   blocked     Windows 不让抢前台（窗口已显示，但没拿到焦点）
   not-running 根本没在跑，调用方该去启动它
 #>
-function Activate-ClientWindow {
-    $procs = @(Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue)
+function Activate-ClientWindow([string]$edition) {
+    $procs = @(Get-WbEditionProcesses $edition)
     if ($procs.Count -eq 0) { return 'not-running' }
-    $exe = Resolve-ClientExe
+    $exe = Resolve-ClientExe $edition
 
-    $cands = @(Get-ClientWindows)
+    $cands = @(Get-ClientWindows $edition)
     if ($cands.Count -eq 0) {
         # 不是藏起来，而是窗口真的销毁了：再拉一次客户端
         # WorkBuddy 用 requestSingleInstanceLock，新进程会把唤起转交给已在跑的主进程
@@ -789,7 +808,7 @@ function Activate-ClientWindow {
                 return 'activated'
             }
             # 少数版本唤起会新建窗口（句柄变了），再找一次可见主窗
-            $now = @(Get-ClientWindows | Where-Object { $_.Class -eq 'Chrome_WidgetWin_1' -and $_.Visible })
+            $now = @(Get-ClientWindows $edition | Where-Object { $_.Class -eq 'Chrome_WidgetWin_1' -and $_.Visible })
             if ($now.Count -gt 0) {
                 [void][WbInterop.Window]::SetForegroundWindow($now[0].Handle)
                 Add-LauncherLog ('托盘唤起: 新窗口 handle=' + $now[0].Handle + ' 已显示')
@@ -850,8 +869,12 @@ function Wait-ClientWindowVisible([IntPtr]$handle, [int]$timeoutMs = 4000) {
 
 # ———————————————————— 渲染 ————————————————————
 function Render-Current {
-    $cur = $script:accounts | Where-Object { $_.IsCurrent } | Select-Object -First 1
-    $running = Test-ClientRunning
+    $cur = $script:accounts | Where-Object { $_.IsCurrent -and $_.Edition -eq $script:activeEdition } | Select-Object -First 1
+    if (-not $cur) {
+        $cur = $script:accounts | Where-Object { $_.IsCurrent } | Select-Object -First 1
+        if ($cur) { $script:activeEdition = $cur.Edition }
+    }
+    $running = Test-ClientRunning $script:activeEdition
     if (-not $cur) {
         $bannerTag.Text = '当前使用'
         $bannerName.Text = '未登录'
@@ -859,30 +882,31 @@ function Render-Current {
         $btnOpen.Visible = $false
         return
     }
-    $bannerTag.Text = if ($running) { '当前使用 · 客户端运行中' } else { '当前使用 · 客户端未运行' }
+    $editionLabel = Get-WbEditionLabel $cur.Edition
+    $bannerTag.Text = if ($running) { '当前使用 · ' + $editionLabel + ' · 客户端运行中' } else { '当前使用 · ' + $editionLabel + ' · 客户端未运行' }
     $btnOpen.Visible = $true
-    $btnOpen.Text = if ($running) { '激活窗口' } else { '启动客户端' }
+    $btnOpen.Text = if ($running) { '显示窗口' } else { '启动客户端' }
     if ($running) {
         Add-Hint $btnOpen @(
-            '把 WorkBuddy 主窗口叫出来',
+            ('把' + $editionLabel + '主窗口叫出来'),
             '缩到托盘时由客户端自己开窗（不会卡死）；最小化会还原；窗口没了会重新拉起'
         )
     } else {
         Add-Hint $btnOpen @(
-            '用当前账号打开 WorkBuddy',
+            ('用当前账号打开' + $editionLabel),
             '只启动，不换号、不合并聊天记录'
         )
     }
     $btnOpen.Enabled = -not $script:busy
     $bannerName.Text = Get-DisplayName $cur
     $n = 0
-    if ($script:stats.ContainsKey($cur.Uid)) { $n = $script:stats[$cur.Uid] }
+    if ($script:stats.ContainsKey($cur.Key)) { $n = $script:stats[$cur.Key] }
     $exp = '登录态未知'
     if ($cur.Expires) {
         if ($cur.Expires -lt (Get-Date)) { $exp = '登录态已过期，切换后需重新登录' }
         else { $exp = '登录态有效至 ' + $cur.Expires.ToString('MM-dd HH:mm') }
     }
-    $bannerDetail.Text = ('{0} · {1} 条聊天记录 · {2}' -f $cur.Uid.Substring(0, 8), $n, $exp)
+    $bannerDetail.Text = ('{0} · {1} · {2} 条聊天记录 · {3}' -f $editionLabel, $cur.Uid.Substring(0, 8), $n, $exp)
 }
 
 function New-AccountCard($acc) {
@@ -891,6 +915,7 @@ function New-AccountCard($acc) {
     $card.Margin = New-Object System.Windows.Forms.Padding -ArgumentList 0, 0, 0, 10
     $card.BackColor = $cBg
     $isCur = $acc.IsCurrent
+    $isActive = [bool]$acc.IsActive
     $avatarColor = New-AvatarColor $acc.Uid
     $displayName = Get-DisplayName $acc
     # 卡片自绘需要的参数放 Tag，避免事件里依赖局部变量
@@ -940,7 +965,7 @@ function New-AccountCard($acc) {
     $nameLbl.Location = New-Object System.Drawing.Point -ArgumentList 72, 20
     $nameLbl.Size = New-Object System.Drawing.Size -ArgumentList 220, 24
     $nameLbl.Cursor = [System.Windows.Forms.Cursors]::Hand
-    $nameLbl.Tag = $acc.Uid
+    $nameLbl.Tag = $acc.Key
     $nameLbl.Add_Click({
         param($s, $e)
         Request-Rename $s.Tag
@@ -948,10 +973,10 @@ function New-AccountCard($acc) {
     $card.Controls.Add($nameLbl)
 
     $n = 0
-    if ($script:stats.ContainsKey($acc.Uid)) { $n = $script:stats[$acc.Uid] }
+    if ($script:stats.ContainsKey($acc.Key)) { $n = $script:stats[$acc.Key] }
 
     # 积分 / 最近到期：由 wbcheckin.py 读取一次后缓存（不需要签到，签到只影响当天 +100）
-    $ck = Get-Checkin $acc.Uid
+    $ck = Get-Checkin $acc.Key
     $creditText = '积分待读取'
     $creditColor = $cMuted
     if ($ck -and -not $ck.error -and $null -ne $ck.total) {
@@ -975,7 +1000,9 @@ function New-AccountCard($acc) {
     $card.Controls.Add($credit)
 
     $meta = New-Object System.Windows.Forms.Label
-    $meta.Text = ('{0} · {1} 条对话 · {2}' -f $acc.Uid.Substring(0, 8), $n, (Format-Ago $acc.Cached))
+    $meta.Text = ('{0}{1} · {2} · {3}条 · {4}' -f $acc.EditionLabel,
+        $(if ($isCur -and -not $isActive) { '·已登录' } else { '' }),
+        $acc.Uid.Substring(0, 8), $n, (Format-Ago $acc.Cached))
     $meta.Font = $fontSmall
     $meta.ForeColor = $cMuted
     $meta.BackColor = $cCard
@@ -983,7 +1010,7 @@ function New-AccountCard($acc) {
     $meta.Size = New-Object System.Drawing.Size -ArgumentList 232, 18
     $card.Controls.Add($meta)
 
-    if ($isCur) {
+    if ($isCur -and $isActive) {
         $badge = New-Object System.Windows.Forms.Label
         $badge.Text = '使用中'
         $badge.Font = $fontSmall
@@ -994,14 +1021,23 @@ function New-AccountCard($acc) {
         $badge.Size = New-Object System.Drawing.Size -ArgumentList 104, 26
         $card.Controls.Add($badge)
     } else {
-        $btn = New-FlatButton '切换' 316 16 94 32 $false
-        $btn.Tag = $acc.Uid
+        $btnText = '切换'
+        $btn = New-FlatButton $btnText 316 16 94 32 $false
+        $btn.Tag = $acc.Key
         $btn.Add_Click({ param($s, $e) Request-Switch $s.Tag })
-        Add-Hint $btn @(
-            ('切换到「' + $acc.Label + '」'),
-            '约 20~40 秒，期间 WorkBuddy 会重启',
-            $(if ($script:cfg.mergeOnSwitch) { '当前账号的对话会一并搬过去（可在底部关闭）' } else { '只换登录态，不动聊天记录' })
-        )
+        if ($isCur) {
+            Add-Hint $btn @(
+                ('切换到' + $acc.EditionLabel + '已登录的「' + $displayName + '」'),
+                '把这个版本的窗口切到前台，并关闭另一个版本，只保留一个窗口',
+                '这个版本已经登录该账号，不会再换登录态'
+            )
+        } else {
+            Add-Hint $btn @(
+                ('切换到「' + $displayName + '」'),
+                '约 20~40 秒，期间两个版本的客户端都会关闭，只保留目标版本一个窗口',
+                $(if ($script:cfg.mergeOnSwitch) { '当前账号的对话会一并合并过去（可在底部关闭）' } else { '只换登录态，不动聊天记录' })
+            )
+        }
         $card.Controls.Add($btn)
     }
 
@@ -1010,7 +1046,7 @@ function New-AccountCard($acc) {
     $btnCredit.Tag = $acc
     $btnCredit.Add_Click({ param($s, $e) Request-Credit $s.Tag })
     Add-Hint $btnCredit @(
-        ('查看「' + $acc.Label + '」的积分明细'),
+        ('查看「' + $displayName + '」的积分明细'),
         '当场读取一次：各积分包的到期时间、剩余分值、来源',
         '只读：不签到、不切换账号、不需要客户端在运行'
     )
@@ -1027,13 +1063,13 @@ function New-AccountCard($acc) {
 function Read-CreditDetail($acc) {
     $py = Find-Py
     if (-not $py -or -not (Test-Path $checkinPy)) { return $null }
-    $auth = Join-Path $storeDir ('account-' + $acc.Uid.Substring(0, 8) + '.info')
-    if (-not (Test-Path $auth)) {
+    $auth = Get-WbSnapshotPath $acc.Edition $acc.Uid
+    if (-not $auth -or -not (Test-Path $auth)) {
         if (Test-Path $acc.Path) { $auth = $acc.Path } else { return $null }
     }
     try {
         $env:PYTHONIOENCODING = 'utf-8'
-        $raw = (Invoke-Hidden $py @($checkinPy, '--status', '--json', '--auth', $auth)).Output.Trim()
+        $raw = (Invoke-Hidden $py @($checkinPy, '--edition', $acc.Edition, '--status', '--json', '--auth', $auth)).Output.Trim()
         if (-not $raw) { return $null }
         return ($raw | ConvertFrom-Json)
     } catch {
@@ -1348,7 +1384,8 @@ function Request-Credit($acc) {
 
     # 关掉弹窗后把新数据写回缓存，卡片上的「N 分 · 最近到期」立刻更新
     if ($data -and $data.ok) {
-        $script:checkin[$acc.Uid] = [pscustomobject]@{
+        if ($acc.Edition -eq 'cn') { $script:checkin.Remove($acc.Uid) }
+        $script:checkin[$acc.Key] = [pscustomobject]@{
             fetched_at    = $data.fetched_at
             plan          = $data.plan.name
             total         = $data.plan.total_credits
@@ -1387,9 +1424,9 @@ function Render-List {
 
 function Refresh-All {
     Set-Status '正在读取账号…'
+    $script:activeEdition = Get-WbActiveEdition
     $script:accounts = Get-AccountList
     Load-Checkin
-    Update-AllCheckin
     $script:stats = Get-SessionStats
     Render-Current
     Render-List
@@ -1400,12 +1437,31 @@ function Refresh-All {
     } else {
         Set-Status ('共 {0} 个账号，本地 {1} 条聊天记录' -f $script:accounts.Count, $total)
     }
+
+    # 积分要联网查询，放到界面显示之后再做，避免打开账号中心时先白等几秒
+    if (-not $script:checkinPending) {
+        $script:checkinPending = $true
+        if (-not $script:checkinTimer) {
+            $script:checkinTimer = New-Object System.Windows.Forms.Timer
+            $script:checkinTimer.Interval = 200
+            $script:checkinTimer.Add_Tick({
+                $script:checkinTimer.Stop()
+                try {
+                    Update-AllCheckin
+                    Render-List
+                } finally {
+                    $script:checkinPending = $false
+                }
+            })
+        }
+        $script:checkinTimer.Start()
+    }
 }
 
 # ———————————————————— 交互：改名 ————————————————————
-function Request-Rename([string]$uid) {
+function Request-Rename([string]$key) {
     if ($script:busy) { return }
-    $acc = $script:accounts | Where-Object { $_.Uid -eq $uid } | Select-Object -First 1
+    $acc = $script:accounts | Where-Object { $_.Key -eq $key } | Select-Object -First 1
     if (-not $acc) { return }
 
     $dlg = New-Object System.Windows.Forms.Form
@@ -1447,7 +1503,7 @@ function Request-Rename([string]$uid) {
 
     $box.SelectAll()
     if ($dlg.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
-        Set-Label $uid $box.Text
+        Set-Label $key $box.Text
         Refresh-All
     }
     $dlg.Dispose()
@@ -1476,12 +1532,15 @@ function Start-Action([string]$label, [string[]]$arguments) {
     $script:watch.Start()
 }
 
-function Request-Switch([string]$uid) {
+function Request-Switch([string]$key) {
     if ($script:busy) { return }
-    $psArgs = @('-Account', $uid.Substring(0, 8))
+    $parts = Split-WbAccountKey $key
+    if (-not $parts) { return }
+    $acc = $script:accounts | Where-Object { $_.Key -eq $key } | Select-Object -First 1
+    if (-not $acc) { return }
+    $psArgs = @('-Edition', $acc.Edition, '-FromEdition', $script:activeEdition, '-Account', $acc.Uid.Substring(0, 8))
     if (-not $script:cfg.mergeOnSwitch) { $psArgs += '-NoMerge' }
-    $acc = $script:accounts | Where-Object { $_.Uid -eq $uid } | Select-Object -First 1
-    $name = if ($acc) { Get-DisplayName $acc } else { $uid.Substring(0, 8) }
+    $name = Get-DisplayName $acc
     Start-Action ('正在切换到 ' + $name + '…') $psArgs
 }
 
@@ -1547,23 +1606,31 @@ $btnLog.Add_Click({
 
 $btnMergeAll.Add_Click({
     if ($script:busy) { return }
-    $cur = $script:accounts | Where-Object { $_.IsCurrent } | Select-Object -First 1
+    $cur = $script:accounts | Where-Object { $_.IsCurrent -and $_.Edition -eq $script:activeEdition } | Select-Object -First 1
+    if (-not $cur) { $cur = $script:accounts | Where-Object { $_.IsCurrent } | Select-Object -First 1 }
     if (-not $cur) { Set-Status '当前没有登录账号，无法合并' $cDanger; return }
-    $msg = "把其他所有账号的聊天记录都合并到「" + (Get-DisplayName $cur) + "」？`r`n`r`n" +
+    $msg = "把【" + $cur.EditionLabel + "】其他所有账号的聊天记录都合并到「" + (Get-DisplayName $cur) + "」？`r`n`r`n" +
+           '只合并同一个版本内的账号，不会跨国内版/国际版搬运。' + "`r`n" +
            '合并后这些对话只出现在当前账号里，其他账号打开就看不到了。' + "`r`n" +
            '聊天正文文件不会删除，合并前也会自动备份数据库。'
     $r = [System.Windows.Forms.MessageBox]::Show($msg, '合并全部聊天记录', 'YesNo', 'Question')
     if ($r -ne 'Yes') { return }
-    Start-Action '正在汇总所有账号的聊天记录…' @('-MergeAll')
+    Start-Action ('正在汇总' + $cur.EditionLabel + '所有账号的聊天记录…') @('-Edition', $cur.Edition, '-MergeAll')
 })
 
 $btnAdd.Add_Click({
     if ($script:busy) { return }
-    $msg = "接下来会退出当前登录态并打开 WorkBuddy 登录页，登录完成后新账号会自动加入列表。`r`n`r`n" +
-           '当前账号的登录态会先备份；如果你中途关掉客户端，会恢复原账号。'
-    $r = [System.Windows.Forms.MessageBox]::Show($msg, '添加账号', 'OKCancel', 'Information')
+    $pick = [System.Windows.Forms.MessageBox]::Show(
+        "要往哪个版本添加账号？`r`n`r`n是 = 国内版`r`n否 = 国际版`r`n取消 = 不添加",
+        '添加账号', 'YesNoCancel', 'Question')
+    if ($pick -eq 'Cancel') { return }
+    $edition = if ($pick -eq 'Yes') { 'cn' } else { 'ai' }
+    $label = Get-WbEditionLabel $edition
+    $msg = '接下来会退出【' + $label + '】当前登录态并打开该版本登录页，登录完成后新账号会自动加入列表。' + "`r`n`r`n" +
+           '只影响' + $label + '，另一个版本保持原样；当前账号的登录态会先备份，中途关掉客户端会恢复原账号。'
+    $r = [System.Windows.Forms.MessageBox]::Show($msg, '添加' + $label + '账号', 'OKCancel', 'Information')
     if ($r -ne 'OK') { return }
-    Start-Action '等待登录新账号（最多 180 秒）…' @('-AddAccount')
+    Start-Action ('等待登录' + $label + '新账号（最多 180 秒）…') @('-Edition', $edition, '-AddAccount')
 })
 
 $btnCheckin.Add_Click({
@@ -1575,10 +1642,11 @@ $btnCheckin.Add_Click({
         Start-Action '正在刷新积分…' @('-RefreshAll')
         return
     }
-    $msg = '接下来会替每个账号领一次今天的签到积分（每天 100 分）。' + "`r`n`r`n" +
+    $msg = '接下来会替国内版和国际版的每个账号各领一次今天的签到积分。' + "`r`n`r`n" +
            '直连模式：不切号、不重启客户端，也不会打断正在进行的对话；通常几秒完成。' + "`r`n" +
-           '当天已领过的账号会自动跳过（幂等）。'
-    $r = [System.Windows.Forms.MessageBox]::Show($msg, '签到全部账号', 'OKCancel', 'Information')
+           '当天已领过的账号会自动跳过（幂等）。' + "`r`n" +
+           '国际版如果当前没有开启签到活动，只会刷新余额，不会领取。'
+    $r = [System.Windows.Forms.MessageBox]::Show($msg, '签到所有账号', 'OKCancel', 'Information')
     if ($r -ne 'OK') { return }
     Start-Action '正在逐个账号签到…' @('-CheckinAll')
 })
