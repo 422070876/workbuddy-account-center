@@ -99,11 +99,61 @@ class CredError(RuntimeError):
 
 # ———————————————————— 定位客户端运行时 ————————————————————
 
+def _version_key(name):
+    """"5.12.3" → (5, 12, 3)；非数字段按 0 处理，保证可比较。"""
+    parts = []
+    for seg in str(name).replace("-", ".").split("."):
+        digits = "".join(ch for ch in seg if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts) or (0,)
+
+
+def _resolve_real_exe(path):
+    """把安装目录里的启动器换成真正的 Electron 二进制。
+
+    5.12 起客户端的布局变成：
+
+        C:\\Program Files\\WorkBuddy\\
+        ├─ WorkBuddy.exe                     ← .NET 启动器：先打 activation-log 再拉子进程，
+        │                                      并且吃掉 -e 参数，拿它跑纯 Node 一句 JS 都不执行
+        └─ versions\\5.12.3\\WorkBuddy-app.exe  ← 真正的 Electron
+
+    所以候选路径命中 `<dir>\\<stem>.exe` 之后，还要看 `<dir>\\versions\\<ver>\\<stem>-app.exe`。
+    找不到就原样返回（兼容还没换布局的老版本）。
+    """
+    if not path:
+        return path
+    base = os.path.basename(path)
+    stem, ext = os.path.splitext(base)
+    if ext.lower() != ".exe":
+        return path
+    root = os.path.dirname(os.path.abspath(path))
+    vdir = os.path.join(root, "versions")
+    if not os.path.isdir(vdir):
+        return path
+    target = stem + "-app.exe"
+    found = []
+    try:
+        names = os.listdir(vdir)
+    except OSError:
+        return path
+    for name in names:
+        p = os.path.join(vdir, name, target)
+        if os.path.isfile(p):
+            found.append((_version_key(name), p))
+    if not found:
+        return path
+    found.sort(key=lambda x: x[0], reverse=True)
+    return found[0][1]
+
+
 def find_runtime(edition="cn"):
     """按 环境变量 → 安装目录 → 注册表 的顺序找对应版本的客户端 exe。
 
     国际版必须用 WorkBuddyAI.exe，国内版必须用 WorkBuddy.exe；
     用错版本会解不开对方的 atRestSecretKey。
+
+    命中启动器时自动换成 versions\\<ver>\\<name>-app.exe（见 _resolve_real_exe）。
     """
     cfg = wb_editions.config(edition)
     if not cfg:
@@ -120,7 +170,7 @@ def find_runtime(edition="cn"):
         override = os.environ.get(name, "").strip()
         if override:
             if os.path.isfile(override):
-                return override
+                return _resolve_real_exe(override)
             raise CredError("%s 指向的文件不存在: %s" % (name, override))
 
     cands = []
@@ -128,7 +178,7 @@ def find_runtime(edition="cn"):
         cands.append(os.path.expandvars(p))
     for p in cands:
         if os.path.isfile(p):
-            return p
+            return _resolve_real_exe(p)
 
     if os.name == "nt":
         try:
@@ -142,7 +192,7 @@ def find_runtime(edition="cn"):
                             if v:
                                 p = v.strip('"')
                                 if os.path.isfile(p):
-                                    return p
+                                    return _resolve_real_exe(p)
                     except OSError:
                         continue
         except ImportError:
@@ -169,6 +219,9 @@ def _run_helper(exe, payload, timeout=25):
         proc.kill()
         raise CredError("客户端运行时解密超时（%d 秒）" % timeout)
     text = out.decode("utf-8", "replace").strip()
+    # 启动器会先往 stdout 打 activation-log（有时还会顶掉 JS 的输出），先剔掉这些行
+    text = "\n".join(ln for ln in text.splitlines()
+                     if not ln.startswith("activation-log")).strip()
     if not text:
         raise CredError("客户端运行时没有返回结果（%s）" %
                         (err.decode("utf-8", "replace").strip()[:120] or "空输出"))
