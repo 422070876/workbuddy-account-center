@@ -176,7 +176,18 @@ WorkBuddy 的每日签到入口叫「Buddy加油站」（客户端左下角头�
 
 **① 直连（默认）**——`wbcred.py` 把登录态里的 `accessToken` 解出来，然后用普通 HTTPS 调官方接口。令牌只在内存里，不落盘、不打印。整个过程不需要客户端在运行，也不需要切号。
 
-解密这一步借的是客户端**自带的运行时**：`WorkBuddy.exe -e <js>` 配 `ELECTRON_RUN_AS_NODE=1`，让 Electron 以纯 Node 跑一段脚本，通过内部原生存储 `electron_browser_workbuddy_storage` 拿到本机的静态密钥，解完就退出。隐藏窗口、1~2 秒、不影响正在运行的客户端。
+解密这一步借的是客户端**自带的运行时**：配 `ELECTRON_RUN_AS_NODE=1` 让 Electron 以纯 Node 跑一段脚本，通过内部原生存储 `electron_browser_workbuddy_storage` 拿到本机的静态密钥，解完就退出。隐藏窗口、1~2 秒、不影响正在运行的客户端。
+
+要用的是**真正的 Electron 二进制**，不是桌面那个启动器。5.12 之后安装目录长这样：
+
+```
+C:\Program Files\WorkBuddy\
+├─ WorkBuddy.exe                        ← 启动器（.NET）：先打 activation-log 再拉子进程，
+│                                          并且吃掉 -e 参数，拿它跑纯 Node 一句 JS 都不执行
+└─ versions\5.12.3\WorkBuddy-app.exe     ← 真正的 Electron（37.x）
+```
+
+所以 `find_runtime()` 拿到的路径如果是 `<dir>\<name>.exe`，会再翻一层 `<dir>\versions\<ver>\<name>-app.exe`（按版本号从新到旧）。国内版 `WorkBuddy.exe` → `WorkBuddy-app.exe`、国际版 `WorkBuddyAI.exe` → `WorkBuddyAI-app.exe` 都适用；目录结构没变的老版本原样返回。
 
 **② 宿主 IPC（回退）**——客户端开着时也可用 `%USERPROFILE%\.workbuddy\wbipc\endpoint.json` 的命名管道，让客户端代发请求并自动补鉴权头。直连不可用（比如换了客户端版本、密钥格式变了）时自动落到这条。
 
@@ -398,7 +409,12 @@ token 过期后客户端会要求登录，登录完正常使用；下次切走�
 把 `~/.workbuddy/migration-backups/` 里对应时间点的 `.db` 复制回 `~/.workbuddy/workbuddy.db`（先完全退出 WorkBuddy）。
 
 **客户端大版本更新后失效？**
-本工具依赖内部的认证文件与数据库结构，大更新后可能失效。先看日志是否报「找不到数据库 / 未找到账号」。
+本工具依赖内部的认证文件、数据库结构和客户端运行时布局，大更新后可能失效。按报错对症：
+
+| 现象 | 多半是 |
+|---|---|
+| 积分全空、日志写「客户端运行时返回了无法解析的内容」 | 客户端换了运行时布局（5.12 把真正二进制挪进 `versions\<ver>\`，外层只剩启动器）。跑 `python wbcred.py --probe` 看它找到的运行时路径对不对，必要时用 `WORKBUDDY_CN_EXE` / `WORKBUDDY_AI_EXE` 直接指到 `versions\<ver>\<name>-app.exe` |
+| 「找不到数据库 / 未找到账号」 | 数据库路径或表结构变了 |
 
 ---
 
