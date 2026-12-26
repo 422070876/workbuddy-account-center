@@ -38,6 +38,10 @@ def label(edition):
 
 
 def auth_dir():
+    # 5.13+ 客户端把登录态迁到 ~/.workbuddy/auth，旧版本仍在 LOCALAPPDATA\CodeBuddyExtension\Data\Public\auth
+    new = os.path.join(HOME, ".workbuddy", "auth")
+    if os.path.isdir(new):
+        return new
     return os.path.join(LOCALAPPDATA, "CodeBuddyExtension", "Data", "Public", "auth")
 
 

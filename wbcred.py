@@ -361,12 +361,12 @@ def _post(base, path, token, body, timeout=25):
         status = e.code
     except Exception as e:
         raise CredError("网络异常: %s" % e)
+    if status in (401, 403):
+        raise CredError("登录态已失效（HTTP %s）" % status)
     try:
         data = json.loads(raw)
     except ValueError:
         raise CredError("接口返回非 JSON（HTTP %s）" % status)
-    if status in (401, 403):
-        raise CredError("登录态已失效（HTTP %s）" % status)
     return data
 
 

@@ -337,6 +337,46 @@ def local_sessions(explicit=None, edition=None):
     return wbcred, list(best.values())
 
 
+def _active_uid(edition):
+    """当前正在登录的账号 uid（从主登录态文件读，不解密）。"""
+    p = wb_editions.main_file(edition)
+    if not p or not os.path.exists(p):
+        return None
+    try:
+        with open(p, encoding="utf-8") as fh:
+            return ((json.load(fh) or {}).get("account") or {}).get("uid")
+    except Exception:
+        return None
+
+
+class _FallbackHost:
+    """先直连；直连失败且该账号正是运行中客户端的当前账号时，回退到宿主 IPC。"""
+
+    def __init__(self, direct, edition):
+        self._direct = direct
+        self._edition = edition
+        self._ipc = None
+
+    def api(self, path, body=None):
+        try:
+            return self._direct.api(path, body)
+        except Exception:
+            if self._ipc is None:
+                self._ipc = Host(self._edition)
+            return self._ipc.api(path, body)
+
+
+def make_host(session, wbcred, allow_ipc=True):
+    direct = wbcred.DirectHost(session)
+    if not allow_ipc:
+        return direct
+    edition = session.get("edition") or "cn"
+    uid = session.get("uid")
+    if uid and uid == _active_uid(edition):
+        return _FallbackHost(direct, edition)
+    return direct
+
+
 def build_host(args):
     """优先直连（不需要客户端在跑），失败再回退到宿主 IPC。"""
     edition = args.edition or (wb_editions.infer_edition(args.auth) if args.auth else None)
@@ -349,7 +389,7 @@ def build_host(args):
             raise
         sessions, wbcred = [], None
     if sessions:
-        return wbcred.DirectHost(sessions[0])
+        return make_host(sessions[0], wbcred, allow_ipc=not args.direct)
     if args.direct or args.auth:
         raise RuntimeError("没有可用的登录态文件，请确认客户端登录过")
     return Host(edition or "cn")
@@ -391,7 +431,7 @@ def _collect_one(session, claim, wbcred):
     edition = session.get("edition") or "cn"
     entry = {"uid": uid, "edition": edition, "ok": False}
     try:
-        host = wbcred.DirectHost(session)
+        host = make_host(session, wbcred)
         result = collect(host, with_claim=claim, uid=uid)
         entry.update(result)
         entry["edition"] = edition
