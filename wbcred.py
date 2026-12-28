@@ -181,6 +181,40 @@ def find_runtime(edition="cn"):
             return _resolve_real_exe(p)
 
     if os.name == "nt":
+        # 装在非默认位置（如 D:\WorkBuddy）时，从运行中的客户端进程反推安装目录
+        exe_names = [n for n in ([cfg.get("exeName")] + list(cfg.get("altExeNames") or [])) if n]
+        query_names = sorted(set(
+            os.path.splitext(n)[0] for n in (exe_names + list(cfg.get("processNames") or [])) if n))
+        if query_names:
+            ps = ("Get-Process -Name " + ",".join("'%s'" % n for n in query_names) +
+                  " -ErrorAction SilentlyContinue | ForEach-Object { $_.Path }")
+            try:
+                r = subprocess.run(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                    capture_output=True, text=True, encoding="utf-8", errors="ignore",
+                    timeout=8, creationflags=CREATE_NO_WINDOW)
+                for line in (r.stdout or "").splitlines():
+                    pp = line.strip().strip('"')
+                    if not pp or not os.path.isfile(pp):
+                        continue
+                    p2 = os.path.dirname(os.path.dirname(os.path.abspath(pp)))
+                    if os.path.basename(p2).lower() == "versions":
+                        root = os.path.dirname(p2)
+                        for n in exe_names:
+                            cand = os.path.join(root, n)
+                            if os.path.isfile(cand):
+                                return _resolve_real_exe(cand)
+            except Exception:
+                pass
+        # 各固定磁盘根目录下的常见安装目录（D:\WorkBuddy\WorkBuddy.exe 等）
+        for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            for n in exe_names:
+                stem = os.path.splitext(n)[0]
+                cand = "%s:\\%s\\%s" % (letter, stem, n)
+                if os.path.isfile(cand):
+                    return _resolve_real_exe(cand)
+
+    if os.name == "nt":
         try:
             import winreg
             for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):

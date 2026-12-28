@@ -263,7 +263,9 @@ function Sync-CurrentSnapshot([string]$edition) {
     $snap = Get-WbSnapshotPath $edition $uid
     if (-not $snap) { return }
     if (Test-Path $snap) {
-        if ((Get-Item $snap).LastWriteTime -ge (Get-Item $main).LastWriteTime) { return }
+        $snapObj = Read-Info $snap
+        $snapUid = if ($snapObj -and $snapObj.account) { [string]$snapObj.account.uid } else { '' }
+        if ($snapUid -eq $uid -and (Get-Item $snap).LastWriteTime -ge (Get-Item $main).LastWriteTime) { return }
     }
     try { Copy-Item $main $snap -Force -ErrorAction Stop } catch { }
 }

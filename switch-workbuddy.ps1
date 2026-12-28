@@ -222,12 +222,34 @@ function Get-DisplayName([string]$edition, [string]$uid) {
 
 function Get-KnownAccounts([string]$edition) {
     $known = @{}
-    $candidates = @()
     $main = Get-WbMainFile $edition
-    if ($main -and (Test-Path $main)) { $candidates += $main }
+
+    # 先把「当前登录账号」落一份快照（首次使用或刚在客户端里换号时可能还没有）。
+    # 主登录态文件随时会被切换覆盖，不能把它当成某个账号的备份，
+    # 否则切到别的号再切回来时会把别人的登录态写进这个账号的快照（账号从列表里消失）。
+    if ($main -and (Test-Path $main)) {
+        $curInfo = Get-AccountInfo $main
+        if ($curInfo -and $curInfo.Uid) {
+            $curSnap = Get-WbSnapshotPath $edition $curInfo.Uid
+            if ($curSnap) {
+                $needCopy = $true
+                if (Test-Path $curSnap) {
+                    $snapInfo = Get-AccountInfo $curSnap
+                    if ($snapInfo -and $snapInfo.Uid -eq $curInfo.Uid -and
+                        (Get-Item $curSnap).LastWriteTime -ge (Get-Item $main).LastWriteTime) {
+                        $needCopy = $false
+                    }
+                }
+                # 快照缺失、内容不是这个账号（被写坏）或主文件更新时才写入
+                if ($needCopy) { Copy-Item $main $curSnap -Force -ErrorAction SilentlyContinue }
+            }
+        }
+    }
+
+    # 可切换账号只认快照文件
     $pattern = Get-WbSnapshotPattern $edition
-    $candidates += Get-ChildItem $storeDir -Filter $pattern -ErrorAction SilentlyContinue |
-        ForEach-Object { $_.FullName }
+    $candidates = @(Get-ChildItem $storeDir -Filter $pattern -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.FullName })
 
     foreach ($p in $candidates) {
         $info = Get-AccountInfo $p
@@ -357,6 +379,9 @@ function Activate-Edition([string]$edition, [string]$name) {
 function Save-CurrentSnapshot([string]$edition, [string]$uid) {
     $main = Get-WbMainFile $edition
     if (-not $uid -or -not $main -or -not (Test-Path $main)) { return }
+    # 主文件里已经是别的账号时不要拿它覆盖这个账号的快照
+    $info = Get-AccountInfo $main
+    if (-not $info -or $info.Uid -ne $uid) { return }
     $snap = Get-WbSnapshotPath $edition $uid
     if ($snap) { Copy-Item $main $snap -Force -ErrorAction SilentlyContinue }
 }
@@ -480,8 +505,15 @@ function Invoke-Switch([string]$edition, [string]$accountPrefix, [string]$fromEd
 
     Set-SwitchTip '正在切换登录态…'
     $main = Get-WbMainFile $edition
+    $srcPath = $known[$target]
+    $srcInfo = if ($srcPath -and (Test-Path $srcPath)) { Get-AccountInfo $srcPath } else { $null }
+    if (-not $srcInfo -or $srcInfo.Uid -ne $target) {
+        Write-SwitchLog ('错误: 账号快照内容不匹配，无法切换到 ' + $target.Substring(0, 8))
+        Show-BusyTip '该账号的本地登录态已损坏，请用「添加账号」重新登录一次' 3000
+        return 1
+    }
     $tmp = Join-Path $authDir ((Split-Path -Leaf $main) + '.tmp-' + [guid]::NewGuid().ToString('N'))
-    Copy-Item $known[$target] $tmp -Force
+    Copy-Item $srcPath $tmp -Force
     Move-Item $tmp $main -Force
     Remove-Item ($main + '.logged-out') -Force -ErrorAction SilentlyContinue
     Copy-Item $main $known[$target] -Force -ErrorAction SilentlyContinue
@@ -692,6 +724,12 @@ function Set-LoginState([string]$edition, [string]$uid) {
     if (-not $known -or -not $known.ContainsKey($uid)) { return $false }
     $src = $known[$uid]
     if (-not $src -or -not (Test-Path $src)) { return $false }
+    # 快照内容必须真的属于目标账号，否则会把别的账号的登录态写进去
+    $srcInfo = Get-AccountInfo $src
+    if (-not $srcInfo -or $srcInfo.Uid -ne $uid) {
+        Write-SwitchLog ('错误: 账号快照内容不匹配，拒绝写入 ' + $uid.Substring(0, 8))
+        return $false
+    }
     $main = Get-WbMainFile $edition
     try {
         $tmp = Join-Path $authDir ((Split-Path -Leaf $main) + '.tmp-' + [guid]::NewGuid().ToString('N'))
@@ -854,7 +892,9 @@ function Invoke-CheckinAllBySwitch([switch]$NoClaim) {
             Set-SwitchTip ('正在切回' + (Get-WbEditionLabel $ed) + '原账号…')
             [void](Stop-EditionProcess $ed)
             Save-CurrentSnapshot $ed (Get-CurrentUid $ed)
-            if (Set-LoginState $ed $o) { }
+            if (-not (Set-LoginState $ed $o)) {
+                Write-SwitchLog ('警告: 切回原账号失败 ' + $o.Substring(0, 8))
+            }
             [void](Start-EditionAndWait $ed)
         }
     }
