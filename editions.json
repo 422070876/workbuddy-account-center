@@ -18,6 +18,9 @@
     ],
     "appPaths": [
       "WorkBuddy.exe"
+    ],
+    "processNames": [
+      "WorkBuddy-app"
     ]
   },
   "ai": {
@@ -46,6 +49,9 @@
     "appPaths": [
       "WorkBuddyAI.exe",
       "WorkBuddy AI.exe"
+    ],
+    "processNames": [
+      "WorkBuddyAI-app"
     ]
   }
 }

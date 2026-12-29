@@ -37,6 +37,9 @@ function Get-WbEditionLabel([string]$edition) {
 }
 
 function Get-WbAuthDir {
+    # 5.13+ 客户端把登录态迁到 %USERPROFILE%\.workbuddy\auth，旧版本仍在 LOCALAPPDATA\CodeBuddyExtension\Data\Public\auth
+    $new = Join-Path $env:USERPROFILE '.workbuddy\auth'
+    if (Test-Path $new) { return $new }
     return (Join-Path $env:LOCALAPPDATA 'CodeBuddyExtension\Data\Public\auth')
 }
 
@@ -123,19 +126,39 @@ function Get-WbEditionExe([string]$edition) {
     foreach ($n in @($cfg.altExeNames)) { if ($n) { $names += [string]$n } }
     $baseNames = @()
     foreach ($n in $names) { $baseNames += [IO.Path]::GetFileNameWithoutExtension($n) }
+    $procNames = @()
+    foreach ($n in @($cfg.processNames)) { if ($n) { $procNames += [string]$n } }
 
     $candidates = @()
 
     # 正在运行的进程最可靠
     try {
-        foreach ($p in @(Get-Process -Name $baseNames -ErrorAction SilentlyContinue)) {
-            if ($p.Path) { $candidates += $p.Path }
+        foreach ($p in @(Get-Process -Name ($baseNames + $procNames) -ErrorAction SilentlyContinue)) {
+            $pp = $null
+            try { $pp = $p.Path } catch { }
+            if (-not $pp) { continue }
+            # 5.12+ 真正运行的是 <安装目录>\versions\<ver>\<name>-app.exe，往上两级拿回启动器
+            $up = Split-Path -Parent (Split-Path -Parent $pp)
+            if ($up -and (Split-Path -Leaf $up) -ieq 'versions') {
+                $root = Split-Path -Parent $up
+                foreach ($n in $names) { $candidates += (Join-Path $root ([string]$n)) }
+            }
+            $candidates += $pp
         }
     } catch { }
 
     foreach ($p in @($cfg.installCandidates)) {
         $x = Expand-WbPath ([string]$p)
         if ($x) { $candidates += $x }
+    }
+
+    # 各固定磁盘根目录下的常见安装目录（D:\WorkBuddy\WorkBuddy.exe 等），兼容装到非系统盘的情况
+    foreach ($d in [IO.DriveInfo]::GetDrives()) {
+        if ($d.DriveType -ne 'Fixed' -or -not $d.IsReady) { continue }
+        foreach ($n in $names) {
+            $dir = Join-Path $d.RootDirectory.FullName ([IO.Path]::GetFileNameWithoutExtension([string]$n))
+            $candidates += (Join-Path $dir ([string]$n))
+        }
     }
 
     foreach ($root in @(
@@ -196,6 +219,8 @@ function Get-WbEditionProcesses([string]$edition) {
     if (-not $cfg) { return @() }
     $names = @([IO.Path]::GetFileNameWithoutExtension([string]$cfg.exeName))
     foreach ($n in @($cfg.altExeNames)) { if ($n) { $names += [IO.Path]::GetFileNameWithoutExtension([string]$n) } }
+    # 5.12+ 真正运行的是 versions\<ver>\<name>-app.exe，进程名与启动器不同
+    foreach ($n in @($cfg.processNames)) { if ($n) { $names += [string]$n } }
 
     $procs = @(Get-Process -Name $names -ErrorAction SilentlyContinue)
     if ($procs.Count -eq 0) { return @() }
@@ -209,7 +234,7 @@ function Get-WbEditionProcesses([string]$edition) {
         try { $path = $p.Path } catch { }
         if (-not $path) { $out += $p; continue }
         if ($path -ieq $exe) { $out += $p; continue }
-        if ($exeDir -and (Split-Path -Parent $path) -ieq $exeDir) { $out += $p; continue }
+        if ($exeDir -and $path.StartsWith($exeDir + '\', [StringComparison]::OrdinalIgnoreCase)) { $out += $p; continue }
     }
     return $out
 }
